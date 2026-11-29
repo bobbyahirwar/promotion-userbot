@@ -168,11 +168,47 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             await ui.callback_autorotate(update, SimpleNamespace())
         text = query.edit_message_text.await_args.kwargs["text"]
         self.assertIn("Account: reporter (202)", text)
+        self.assertIn(f"{ui._account_marker(1)} Account: reporter (202)", text)
         self.assertIn("Synced groups: 0", text)
         self.assertIn("Saved messages: 0", text)
         self.assertNotIn(1, ui._active_custom_interval_accounts)
         self.assertIsNotNone(ui._get_custom_interval_input(1, 101))
         start.assert_not_awaited()
+
+    async def test_started_configuration_status_uses_the_account_picker_marker(self):
+        config = {
+            "_id": "config-id",
+            "name": "Rotation",
+            "group_ids": [],
+            "message_ids": [],
+            "interval_seconds": 300,
+            "status": "running",
+        }
+        query = SimpleNamespace(
+            id="start-account-one",
+            data="ar:101:start:config-id",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+            from_user=SimpleNamespace(id=1),
+        )
+        update = SimpleNamespace(
+            callback_query=query,
+            effective_user=SimpleNamespace(id=1),
+        )
+        with (
+            patch.object(
+                ui.autorotate,
+                "start_config",
+                new=AsyncMock(return_value=(True, "Started")),
+            ),
+            patch.object(ui.autorotate, "get_config", new=AsyncMock(return_value=config)),
+        ):
+            await ui.callback_autorotate(update, SimpleNamespace(bot=object()))
+
+        text = query.edit_message_text.await_args.kwargs["text"]
+        self.assertIn(f"{ui._account_marker(0)} Rotation\n", text)
+        self.assertIn("Started", text)
+        self.assertIn("Status: running", text)
 
     async def test_group_toggle_and_select_all_use_callback_selection_state(self):
         ui._ui_drafts[(1, 101)] = {

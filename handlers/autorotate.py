@@ -155,6 +155,13 @@ def _account_marker(index: int) -> str:
     return "".join(keycaps[digit] for digit in number)
 
 
+def _account_marker_for(account_id: int, records: list[dict]) -> str:
+    for index, record in enumerate(records):
+        if int(record["account_id"]) == int(account_id):
+            return _account_marker(index)
+    raise RuntimeError(f"AutoRotate account {account_id} is no longer available.")
+
+
 def _interval_label(seconds: int) -> str:
     return autorotate.INTERVAL_PRESET_LABELS.get(seconds, f"{seconds} seconds")
 
@@ -193,7 +200,7 @@ def _row_label(text: str, limit: int = 36) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-async def _show_home(query, text: str = "Auto Message Rotation") -> None:
+async def _show_home(query, text: str = "🔄 AutoRotate Dashboard") -> None:
     account_id = current_account_id()
     if account_id is not None:
         db = get_db(account_id)
@@ -203,13 +210,14 @@ async def _show_home(query, text: str = "Auto Message Rotation") -> None:
             None,
         )
         name = (account or {}).get("name") or str(account_id)
+        marker = _account_marker_for(account_id, records)
         client = account_manager.clients.get(account_id)
         connection = "Connected" if client and client.is_connected else "Disconnected"
         running = await db.autorotate_configs.count_documents({"status": "running"})
         groups = await db.groups.count_documents({})
         messages = await db.messages.count_documents({})
         text = (
-            f"{text}\n\nAccount: {name} ({account_id})\n"
+            f"{text}\n\n{marker} Account: {name} ({account_id})\n"
             f"Connection: {connection}\n"
             f"Synced groups: {groups}\nSaved messages: {messages}\n"
             f"AutoRotate: {running} running configuration(s)"
@@ -232,7 +240,7 @@ async def _account_picker_content() -> tuple[str, InlineKeyboardMarkup]:
         ])
     rows = []
     lines = ["🔄 AutoRotate Manager", "", "Select an account:"]
-    for index, record in enumerate(records):
+    for record in records:
         account_id = int(record["account_id"])
         client = account_manager.clients.get(account_id)
         connected = bool(client and client.is_connected)
@@ -242,7 +250,7 @@ async def _account_picker_content() -> tuple[str, InlineKeyboardMarkup]:
         )
         rotation_status = "Running" if running else "Stopped"
         name = record.get("name") or str(account_id)
-        marker = _account_marker(index)
+        marker = _account_marker_for(account_id, records)
         lines.append(
             f"{marker} {name} ({account_id}) — {status}; AutoRotate {rotation_status}"
         )
@@ -407,12 +415,15 @@ async def _show_interval_picker(query, user_id: int, notice: str | None = None) 
 
 
 async def _show_configuration_list(query, page: int = 0, active_only: bool = False) -> None:
+    account_id = _ui_account_id()
+    marker = _account_marker_for(account_id, await account_manager.list_accounts())
     query_filter = {"status": "running"} if active_only else {}
-    configs = await get_db(_ui_account_id()).autorotate_configs.find(
+    configs = await get_db(account_id).autorotate_configs.find(
         query_filter
     ).sort("created_at", -1).to_list(None)
     start, end, page_count = _page_bounds(len(configs), page)
     title = "Active Configurations" if active_only else "Manage Configurations"
+    title = f"{marker} {title}"
     if not configs:
         await _edit_query(
             query,
@@ -445,7 +456,9 @@ async def _show_configuration_list(query, page: int = 0, active_only: bool = Fal
 
 
 async def _configuration_text(config: dict) -> str:
-    db = get_db(_ui_account_id())
+    account_id = _ui_account_id()
+    marker = _account_marker_for(account_id, await account_manager.list_accounts())
+    db = get_db(account_id)
     group_ids = config.get("group_ids", [])
     groups = await db.groups.find({"chat_id": {"$in": group_ids}}).to_list(len(group_ids))
     by_id = {group["chat_id"]: group for group in groups}
@@ -480,7 +493,7 @@ async def _configuration_text(config: dict) -> str:
         )
 
     return (
-        f"{config.get('name', 'AutoRotate')}\n"
+        f"{marker} {config.get('name', 'AutoRotate')}\n"
         f"ID: {config['_id']}\n"
         f"Interval: {_interval_label(int(config.get('interval_seconds', 10)))}\n"
         f"Status: {config.get('status', 'stopped')}"
@@ -1383,6 +1396,8 @@ def _interval_text(config: dict) -> str:
 
 
 async def _show_config(update: Update, config: dict) -> None:
+    account_id = _ui_account_id()
+    marker = _account_marker_for(account_id, await account_manager.list_accounts())
     db = get_db(_ui_account_id())
     group_ids = config.get("group_ids", [])
     groups = await db.groups.find({"chat_id": {"$in": group_ids}}).to_list(len(group_ids))
@@ -1404,7 +1419,7 @@ async def _show_config(update: Update, config: dict) -> None:
         status += " (private test)"
     interval = int(config.get("interval_seconds", 10))
     text = (
-        f"Auto-rotation: {config.get('name', 'Unnamed')}\n"
+        f"{marker} Auto-rotation: {config.get('name', 'Unnamed')}\n"
         f"ID: {config['_id']}\n"
         f"Status: {status}\n"
         f"Interval: {interval} seconds\n"
@@ -1426,7 +1441,9 @@ async def _show_config(update: Update, config: dict) -> None:
 
 
 async def _list_configs(update: Update) -> None:
-    db = get_db(_ui_account_id())
+    account_id = _ui_account_id()
+    marker = _account_marker_for(account_id, await account_manager.list_accounts())
+    db = get_db(account_id)
     configs = await db.autorotate_configs.find().sort("created_at", 1).to_list(100)
     if not configs:
         await _reply(update, "No auto-rotation configurations. Use /autorotate create [name].")
@@ -1436,7 +1453,7 @@ async def _list_configs(update: Update) -> None:
         {"chat_id": {"$in": all_group_ids}}
     ).to_list(len(all_group_ids)) if all_group_ids else []
     group_by_id = {group["chat_id"]: group for group in group_docs}
-    lines = ["Auto-rotation configurations"]
+    lines = [f"{marker} Auto-rotation configurations"]
     for config in configs:
         group_names = [
             f"{_group_name(group_by_id[gid])} ({gid})" if gid in group_by_id else f"{gid} (missing)"
