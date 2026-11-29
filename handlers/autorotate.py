@@ -23,9 +23,10 @@ MAX_REPLY_LENGTH = 3500
 PAGE_SIZE = 8
 _callback_ids: set[str] = set()
 _callback_order: list[str] = []
-_callback_locks: dict[int, asyncio.Lock] = {}
-_ui_drafts: dict[int, dict] = {}
-_custom_interval_inputs: dict[int, dict] = {}
+_callback_locks: dict[tuple[int, int], asyncio.Lock] = {}
+_ui_drafts: dict[tuple[int, int], dict] = {}
+_custom_interval_inputs: dict[tuple[int, int], dict] = {}
+_active_custom_interval_accounts: dict[int, int] = {}
 _log = logging.getLogger(__name__)
 
 _INTERVAL_BUTTONS = tuple(
@@ -100,6 +101,58 @@ def _ui_account_id() -> int:
     if account_id is None:
         raise RuntimeError("Select a Telegram account before managing AutoRotate.")
     return int(account_id)
+
+
+def _state_key(user_id: int, account_id: int | None = None) -> tuple[int, int]:
+    return int(user_id), int(account_id if account_id is not None else _ui_account_id())
+
+
+def _get_draft(user_id: int, account_id: int | None = None) -> dict | None:
+    return _ui_drafts.get(_state_key(user_id, account_id))
+
+
+def _set_draft(user_id: int, draft: dict) -> None:
+    account_id = int(draft.get("account_id") or _ui_account_id())
+    draft["account_id"] = account_id
+    _ui_drafts[_state_key(user_id, account_id)] = draft
+
+
+def _pop_draft(user_id: int, account_id: int | None = None) -> dict | None:
+    return _ui_drafts.pop(_state_key(user_id, account_id), None)
+
+
+def _set_custom_interval_input(user_id: int, pending: dict, account_id: int) -> None:
+    account_id = int(account_id)
+    pending["account_id"] = account_id
+    _custom_interval_inputs[_state_key(user_id, account_id)] = pending
+    _active_custom_interval_accounts[int(user_id)] = account_id
+
+
+def _get_custom_interval_input(
+    user_id: int, account_id: int | None = None
+) -> dict | None:
+    return _custom_interval_inputs.get(_state_key(user_id, account_id))
+
+
+def _pop_custom_interval_input(
+    user_id: int, account_id: int | None = None
+) -> dict | None:
+    key = _state_key(user_id, account_id)
+    pending = _custom_interval_inputs.pop(key, None)
+    if _active_custom_interval_accounts.get(key[0]) == key[1]:
+        _active_custom_interval_accounts.pop(key[0], None)
+    return pending
+
+
+def _account_marker(index: int) -> str:
+    keycaps = {
+        "0": "0️⃣", "1": "1️⃣", "2": "2️⃣", "3": "3️⃣", "4": "4️⃣",
+        "5": "5️⃣", "6": "6️⃣", "7": "7️⃣", "8": "8️⃣", "9": "9️⃣",
+    }
+    number = str(index + 1)
+    if number == "10":
+        return "🔟"
+    return "".join(keycaps[digit] for digit in number)
 
 
 def _interval_label(seconds: int) -> str:
@@ -179,7 +232,7 @@ async def _account_picker_content() -> tuple[str, InlineKeyboardMarkup]:
         ])
     rows = []
     lines = ["🔄 AutoRotate Manager", "", "Select an account:"]
-    for record in records:
+    for index, record in enumerate(records):
         account_id = int(record["account_id"])
         client = account_manager.clients.get(account_id)
         connected = bool(client and client.is_connected)
@@ -189,11 +242,12 @@ async def _account_picker_content() -> tuple[str, InlineKeyboardMarkup]:
         )
         rotation_status = "Running" if running else "Stopped"
         name = record.get("name") or str(account_id)
+        marker = _account_marker(index)
         lines.append(
-            f"• {name} ({account_id}) — {status}; AutoRotate {rotation_status}"
+            f"{marker} {name} ({account_id}) — {status}; AutoRotate {rotation_status}"
         )
         rows.append([InlineKeyboardButton(
-            f"{'✅' if connected else '⚠️'} {name} — {rotation_status}",
+            f"{marker} {'✅' if connected else '⚠️'} {name} — {rotation_status}",
             callback_data=f"ar:select:{account_id}",
         )])
     rows.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="acct:home")])
@@ -224,7 +278,7 @@ async def _load_pickable_messages() -> list[dict]:
 
 
 async def _show_group_picker(query, user_id: int, page: int = 0, notice: str | None = None) -> None:
-    draft = _ui_drafts.get(user_id)
+    draft = _get_draft(user_id)
     if not draft:
         await _show_home(query, "This selection expired. Start again.")
         return
@@ -273,7 +327,7 @@ async def _show_group_picker(query, user_id: int, page: int = 0, notice: str | N
 
 
 async def _show_message_picker(query, user_id: int, page: int = 0, notice: str | None = None) -> None:
-    draft = _ui_drafts.get(user_id)
+    draft = _get_draft(user_id)
     if not draft:
         await _show_home(query, "This selection expired. Start again.")
         return
@@ -322,7 +376,7 @@ async def _show_message_picker(query, user_id: int, page: int = 0, notice: str |
 
 
 async def _show_interval_picker(query, user_id: int, notice: str | None = None) -> None:
-    draft = _ui_drafts.get(user_id)
+    draft = _get_draft(user_id)
     if not draft:
         await _show_home(query, "This selection expired. Start again.")
         return
@@ -370,7 +424,7 @@ async def _show_configuration_list(query, page: int = 0, active_only: bool = Fal
     rows = []
     for config in configs[start:end]:
         status = config.get("status", "stopped")
-        draft = _ui_drafts.get(OWNER_ID)
+        draft = _get_draft(OWNER_ID)
         if draft and draft.get("config_id") == str(config["_id"]):
             status = "pending confirmation"
         label = f"{config.get('name', 'Rotation')} · {status} · {len(config.get('group_ids', []))} groups"
@@ -453,7 +507,7 @@ async def _show_configuration(query, config_id: str, notice: str | None = None) 
     config_id = str(config["_id"])
     status = config.get("status", "stopped")
     rows = []
-    pending_draft = _ui_drafts.get(OWNER_ID)
+    pending_draft = _get_draft(OWNER_ID)
     if pending_draft and pending_draft.get("config_id") == config_id and pending_draft.get("mode") == "new":
         rows.append([InlineKeyboardButton("✅ Confirm & Save", callback_data=_callback("ok", config_id))])
         rows.append([InlineKeyboardButton("Cancel Draft", callback_data=_callback("cancel", config_id))])
@@ -487,7 +541,7 @@ async def _show_configuration(query, config_id: str, notice: str | None = None) 
 
 
 async def _begin_group_edit(query, user_id: int, config: dict, mode: str) -> None:
-    _ui_drafts[user_id] = {
+    _set_draft(user_id, {
         "account_id": _ui_account_id(),
         "mode": mode,
         "config_id": str(config["_id"]),
@@ -495,12 +549,12 @@ async def _begin_group_edit(query, user_id: int, config: dict, mode: str) -> Non
         "message_ids": list(config.get("message_ids", [])),
         "interval_seconds": int(config.get("interval_seconds", 10)),
         "name": config.get("name", "Rotation"),
-    }
+    })
     await _show_group_picker(query, user_id)
 
 
 async def _begin_message_edit(query, user_id: int, config: dict) -> None:
-    _ui_drafts[user_id] = {
+    _set_draft(user_id, {
         "account_id": _ui_account_id(),
         "mode": "edit_messages",
         "config_id": str(config["_id"]),
@@ -508,12 +562,12 @@ async def _begin_message_edit(query, user_id: int, config: dict) -> None:
         "message_ids": list(config.get("message_ids", [])),
         "interval_seconds": int(config.get("interval_seconds", 10)),
         "name": config.get("name", "Rotation"),
-    }
+    })
     await _show_message_picker(query, user_id)
 
 
 async def _begin_interval_edit(query, user_id: int, config: dict) -> None:
-    _ui_drafts[user_id] = {
+    _set_draft(user_id, {
         "account_id": _ui_account_id(),
         "mode": "edit_interval",
         "config_id": str(config["_id"]),
@@ -521,7 +575,7 @@ async def _begin_interval_edit(query, user_id: int, config: dict) -> None:
         "message_ids": list(config.get("message_ids", [])),
         "interval_seconds": int(config.get("interval_seconds", 10)),
         "name": config.get("name", "Rotation"),
-    }
+    })
     await _show_interval_picker(query, user_id)
 
 
@@ -600,15 +654,14 @@ async def _show_creation_summary(query, draft: dict) -> None:
 
 
 async def _show_custom_interval_prompt(query, user_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
-    draft = _ui_drafts.get(user_id)
-    if not draft:
+    draft = _get_draft(user_id)
+    if draft is None:
         await _show_home(query, "This selection expired. Start again.")
         return
-    _custom_interval_inputs[user_id] = {
+    _set_custom_interval_input(user_id, {
         "chat_id": query.message.chat_id,
         "message_id": query.message.message_id,
-        "account_id": draft.get("account_id"),
-    }
+    }, int(draft.get("account_id") or _ui_account_id()))
     await _edit_query(
         query,
         "Send a custom interval in seconds (10–86400). "
@@ -619,20 +672,19 @@ async def _show_custom_interval_prompt(query, user_id: int, context: ContextType
 
 async def _handle_custom_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = _owner_id(update)
-    if user_id != OWNER_ID:
+    if user_id is None or user_id != OWNER_ID:
         return
-    pending = _custom_interval_inputs.get(user_id)
+    account_id = _active_custom_interval_accounts.get(user_id)
+    if account_id is None:
+        return
+    pending = _get_custom_interval_input(user_id, account_id)
     message = update.effective_message
     if not pending or not message or message.chat_id != pending["chat_id"]:
         return
-    account_id = pending.get("account_id") or account_manager.selected_account_id
-    if account_id is None:
-        await message.reply_text("Select a Telegram account before managing AutoRotate.")
-        return
     records = await account_manager.list_accounts()
     if not any(int(item["account_id"]) == int(account_id) for item in records):
-        _custom_interval_inputs.pop(user_id, None)
-        _ui_drafts.pop(user_id, None)
+        _pop_custom_interval_input(user_id, account_id)
+        _pop_draft(user_id, account_id)
         await message.reply_text(
             "This account is no longer available. Reopen AutoRotate and select an account."
         )
@@ -673,12 +725,12 @@ async def _apply_custom_interval(
         )
         return
 
-    _custom_interval_inputs.pop(user_id, None)
-    draft = _ui_drafts.get(user_id)
+    account_id = int(pending["account_id"])
+    _pop_custom_interval_input(user_id, account_id)
+    draft = _get_draft(user_id, account_id)
     if not draft:
         await editor.edit_message_text("This selection expired. Send /autorotate to start again.")
         return
-    account_id = int(draft.get("account_id") or _ui_account_id())
     draft["interval_seconds"] = seconds
     try:
         if draft.get("mode") == "new":
@@ -689,7 +741,7 @@ async def _apply_custom_interval(
                 {"interval_seconds": seconds},
                 account_id=account_id,
             )
-            _ui_drafts.pop(user_id, None)
+            _pop_draft(user_id, account_id)
             if not updated:
                 await editor.edit_message_text("Pause or stop the configuration before changing its interval.")
                 return
@@ -703,7 +755,7 @@ async def _apply_custom_interval(
 
 
 async def _save_group_edit(query, user_id: int) -> None:
-    draft = _ui_drafts.get(user_id)
+    draft = _get_draft(user_id)
     if not draft:
         await _show_home(query, "This selection expired. Start again.")
         return
@@ -714,7 +766,7 @@ async def _save_group_edit(query, user_id: int) -> None:
         account_id=account_id,
     )
     config_id = draft["config_id"]
-    _ui_drafts.pop(user_id, None)
+    _pop_draft(user_id)
     if not updated:
         await _show_configuration(query, config_id, "Pause or stop this configuration before editing its groups.")
         return
@@ -722,7 +774,7 @@ async def _save_group_edit(query, user_id: int) -> None:
 
 
 async def _save_message_edit(query, user_id: int) -> None:
-    draft = _ui_drafts.get(user_id)
+    draft = _get_draft(user_id)
     if not draft:
         await _show_home(query, "This selection expired. Start again.")
         return
@@ -734,7 +786,7 @@ async def _save_message_edit(query, user_id: int) -> None:
         account_id=account_id,
     )
     config_id = draft["config_id"]
-    _ui_drafts.pop(user_id, None)
+    _pop_draft(user_id)
     if not updated:
         await _show_configuration(query, config_id, "Pause or stop this configuration before editing its messages.")
         return
@@ -779,25 +831,25 @@ async def _dispatch_callback(
     account_id = _ui_account_id()
 
     if action == "accounts":
-        _ui_drafts.pop(user_id, None)
-        _custom_interval_inputs.pop(user_id, None)
+        _pop_draft(user_id)
+        _pop_custom_interval_input(user_id)
         text, keyboard = await _account_picker_content()
         await _edit_query(query, text, keyboard)
     elif action == "home":
-        _ui_drafts.pop(user_id, None)
-        _custom_interval_inputs.pop(user_id, None)
+        _pop_draft(user_id)
+        _pop_custom_interval_input(user_id)
         await _show_home(query)
     elif action == "help":
         await _show_help(query)
     elif action == "create":
-        _ui_drafts[user_id] = {
+        _set_draft(user_id, {
             "account_id": account_id,
             "mode": "new",
             "name": f"Rotation {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}",
             "group_ids": [],
             "message_ids": [],
             "interval_seconds": 10,
-        }
+        })
         await _show_group_picker(query, user_id)
     elif action in {"manage", "active"}:
         page = int(data[2]) if len(data) > 2 else 0
@@ -840,7 +892,7 @@ async def _dispatch_callback(
         await _show_group_picker(query, user_id, int(data[2]))
     elif action in {"gt", "ga", "gc"}:
         groups, _ = await _load_pickable_groups()
-        draft = _ui_drafts.get(user_id)
+        draft = _get_draft(user_id)
         if not draft:
             await _show_home(query, "This selection expired. Start again.")
             return
@@ -858,14 +910,14 @@ async def _dispatch_callback(
             draft["group_ids"] = _clear_selection(draft["group_ids"], eligible)
         await _show_group_picker(query, user_id, page)
     elif action == "gb":
-        draft = _ui_drafts.pop(user_id, None)
-        _custom_interval_inputs.pop(user_id, None)
+        draft = _pop_draft(user_id)
+        _pop_custom_interval_input(user_id)
         if draft and draft.get("config_id"):
             await _show_configuration(query, draft["config_id"])
         else:
             await _show_home(query)
     elif action == "gn":
-        draft = _ui_drafts.get(user_id)
+        draft = _get_draft(user_id)
         if not draft:
             await _show_home(query, "This selection expired. Start again.")
         elif not draft["group_ids"] and draft.get("mode") == "new":
@@ -883,7 +935,7 @@ async def _dispatch_callback(
         await _show_message_picker(query, user_id, int(data[2]))
     elif action in {"mt", "ma", "mc"}:
         messages = await _load_pickable_messages()
-        draft = _ui_drafts.get(user_id)
+        draft = _get_draft(user_id)
         if not draft:
             await _show_home(query, "This selection expired. Start again.")
             return
@@ -902,16 +954,16 @@ async def _dispatch_callback(
             draft["message_ids"] = _clear_selection(draft["message_ids"], eligible)
         await _show_message_picker(query, user_id, page)
     elif action == "mg":
-        draft = _ui_drafts.get(user_id)
+        draft = _get_draft(user_id)
         if not draft:
             await _show_home(query, "This selection expired. Start again.")
         elif draft.get("mode") == "new":
             await _show_group_picker(query, user_id)
         else:
-            _ui_drafts.pop(user_id, None)
+            _pop_draft(user_id)
             await _show_configuration(query, draft["config_id"])
     elif action == "mn":
-        draft = _ui_drafts.get(user_id)
+        draft = _get_draft(user_id)
         if not draft:
             await _show_home(query, "This selection expired. Start again.")
         elif not draft["message_ids"] and draft.get("mode") == "new":
@@ -925,17 +977,17 @@ async def _dispatch_callback(
         else:
             await _show_interval_picker(query, user_id)
     elif action == "mb":
-        draft = _ui_drafts.get(user_id)
+        draft = _get_draft(user_id)
         if not draft:
             await _show_home(query, "This selection expired. Start again.")
         elif draft.get("mode") == "new":
             await _show_message_picker(query, user_id)
         else:
-            _ui_drafts.pop(user_id, None)
+            _pop_draft(user_id)
             await _show_configuration(query, draft["config_id"])
     elif action == "is":
         seconds = int(data[2])
-        draft = _ui_drafts.get(user_id)
+        draft = _get_draft(user_id)
         if not draft:
             await _show_home(query, "This selection expired. Start again.")
         elif interval_error := autorotate.interval_validation_error(seconds):
@@ -954,7 +1006,7 @@ async def _dispatch_callback(
                 account_id=account_id,
             )
             config_id = draft["config_id"]
-            _ui_drafts.pop(user_id, None)
+            _pop_draft(user_id)
             await _show_configuration(
                 query,
                 config_id,
@@ -963,8 +1015,8 @@ async def _dispatch_callback(
     elif action == "ic":
         await _show_custom_interval_prompt(query, user_id, context)
     elif action == "ib":
-        _custom_interval_inputs.pop(user_id, None)
-        draft = _ui_drafts.get(user_id)
+        _pop_custom_interval_input(user_id)
+        draft = _get_draft(user_id)
         if not draft:
             await _show_home(query, "This selection expired. Start again.")
         elif draft.get("mode") == "new":
@@ -978,8 +1030,8 @@ async def _dispatch_callback(
             {"status": "stopped"},
             account_id=account_id,
         )
-        _ui_drafts.pop(user_id, None)
-        _custom_interval_inputs.pop(user_id, None)
+        _pop_draft(user_id)
+        _pop_custom_interval_input(user_id)
         await _show_configuration(
             query,
             config_id,
@@ -988,8 +1040,8 @@ async def _dispatch_callback(
     elif action == "cancel":
         config_id = data[2]
         await autorotate.delete_config(config_id, account_id)
-        _ui_drafts.pop(user_id, None)
-        _custom_interval_inputs.pop(user_id, None)
+        _pop_draft(user_id)
+        _pop_custom_interval_input(user_id)
         await _show_home(query, "Configuration cancelled.")
     elif action in {"start", "test", "pause", "resume", "stop"}:
         await _run_config_action(query, context, action, data[2])
@@ -1063,8 +1115,10 @@ async def callback_autorotate(update: Update, context: ContextTypes.DEFAULT_TYPE
             text, keyboard = await _account_picker_content()
             await _edit_query(query, text, keyboard)
             return
-        _ui_drafts.pop(OWNER_ID, None)
-        _custom_interval_inputs.pop(OWNER_ID, None)
+        if _get_custom_interval_input(OWNER_ID, account_id):
+            _active_custom_interval_accounts[OWNER_ID] = account_id
+        else:
+            _active_custom_interval_accounts.pop(OWNER_ID, None)
         await _safe_answer(query)
         with account_context(account_id):
             await _show_home(query)
@@ -1074,12 +1128,12 @@ async def callback_autorotate(update: Update, context: ContextTypes.DEFAULT_TYPE
         account_id = int(parts[1])
         action_data = ["ar", parts[2], *parts[3:]]
     else:
-        account_id = (
-            current_account_id()
-            or account_manager.selected_account_id
-            or (_ui_drafts.get(OWNER_ID) or {}).get("account_id")
+        await _safe_answer(
+            query,
+            "This AutoRotate menu has expired. Reopen it with /autorotate.",
+            show_alert=True,
         )
-        action_data = parts
+        return
 
     if account_id is not None:
         records = await account_manager.list_accounts()
@@ -1087,21 +1141,6 @@ async def callback_autorotate(update: Update, context: ContextTypes.DEFAULT_TYPE
             await _safe_answer(query, "This account is no longer available.", show_alert=True)
             return
         scoped_action = action_data[1]
-        draft = _ui_drafts.get(OWNER_ID)
-        if (
-            scoped_action not in {"accounts", "home"}
-            and draft
-            and draft.get("account_id") is not None
-            and int(draft["account_id"]) != int(account_id)
-        ):
-            _ui_drafts.pop(OWNER_ID, None)
-            _custom_interval_inputs.pop(OWNER_ID, None)
-            await _safe_answer(
-                query,
-                "This draft belongs to another account. Reopen it from that account's dashboard.",
-                show_alert=True,
-            )
-            return
         if scoped_action in {"start", "resume", "test"}:
             try:
                 account_manager.get_client(int(account_id))
@@ -1136,7 +1175,7 @@ async def _callback_autorotate_scoped(
         _callback_ids.discard(_callback_order.pop(0))
 
     user_id = OWNER_ID
-    lock = _callback_locks.setdefault(user_id, asyncio.Lock())
+    lock = _callback_locks.setdefault(_state_key(user_id), asyncio.Lock())
     async with lock:
         data = action_data or (query.data or "").split(":")
         action = data[1]

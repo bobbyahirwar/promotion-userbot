@@ -67,6 +67,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.account_scope.__enter__()
         ui._ui_drafts.clear()
         ui._custom_interval_inputs.clear()
+        ui._active_custom_interval_accounts.clear()
         ui._callback_ids.clear()
         ui._callback_order.clear()
         ui._callback_locks.clear()
@@ -126,7 +127,32 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("Shreya" in label for label in labels))
         self.assertTrue(any("reporter" in label for label in labels))
 
+    async def test_account_picker_uses_a_distinct_marker_for_every_account(self):
+        _, markup = await ui._account_picker_content()
+        labels = [
+            button.text
+            for row in markup.inline_keyboard
+            for button in row
+            if button.callback_data.startswith("ar:select:")
+        ]
+        markers = [ui._account_marker(index) for index in range(len(labels))]
+        self.assertEqual(len(markers), len(set(markers)))
+        self.assertTrue(all(label.startswith(marker) for label, marker in zip(labels, markers)))
+        self.assertEqual(len({ui._account_marker(index) for index in range(25)}), 25)
+
+    async def test_ui_drafts_and_custom_inputs_are_isolated_by_account(self):
+        ui._set_draft(1, {"account_id": 101, "name": "first"})
+        ui._set_draft(1, {"account_id": 202, "name": "second"})
+        ui._set_custom_interval_input(1, {"chat_id": 1}, 101)
+        ui._set_custom_interval_input(1, {"chat_id": 1}, 202)
+
+        self.assertEqual(ui._get_draft(1, 101)["name"], "first")
+        self.assertEqual(ui._get_draft(1, 202)["name"], "second")
+        self.assertIsNotNone(ui._get_custom_interval_input(1, 101))
+        self.assertIsNotNone(ui._get_custom_interval_input(1, 202))
+
     async def test_selecting_an_account_opens_only_its_dashboard_without_starting(self):
+        ui._set_custom_interval_input(1, {"chat_id": 1}, 101)
         query = SimpleNamespace(
             id="select-reporter",
             data="ar:select:202",
@@ -144,10 +170,12 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Account: reporter (202)", text)
         self.assertIn("Synced groups: 0", text)
         self.assertIn("Saved messages: 0", text)
+        self.assertNotIn(1, ui._active_custom_interval_accounts)
+        self.assertIsNotNone(ui._get_custom_interval_input(1, 101))
         start.assert_not_awaited()
 
     async def test_group_toggle_and_select_all_use_callback_selection_state(self):
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "mode": "new",
             "name": "Rotation",
             "group_ids": [],
@@ -168,26 +196,26 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(ui, "_load_pickable_groups", new=AsyncMock(return_value=(groups, set()))):
             await ui.callback_autorotate(update, SimpleNamespace())
-        self.assertEqual(ui._ui_drafts[1]["group_ids"], [101])
+        self.assertEqual(ui._ui_drafts[(1, 101)]["group_ids"], [101])
 
         query.id = "select-all"
         query.data = "ar:101:ga:0"
         with patch.object(ui, "_load_pickable_groups", new=AsyncMock(return_value=(groups, set()))):
             await ui.callback_autorotate(update, SimpleNamespace())
-        self.assertEqual(ui._ui_drafts[1]["group_ids"], [101, 202])
+        self.assertEqual(ui._ui_drafts[(1, 101)]["group_ids"], [101, 202])
 
         query.id = "clear"
         query.data = "ar:101:gc:0"
         with patch.object(ui, "_load_pickable_groups", new=AsyncMock(return_value=(groups, set()))):
             await ui.callback_autorotate(update, SimpleNamespace())
-        self.assertEqual(ui._ui_drafts[1]["group_ids"], [])
+        self.assertEqual(ui._ui_drafts[(1, 101)]["group_ids"], [])
 
     async def test_message_toggle_and_select_all_use_callback_selection_state(self):
         messages = [
             {"_id": "message-1", "type": "text", "text": "first"},
             {"_id": "message-2", "type": "text", "text": "second"},
         ]
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "mode": "new",
             "name": "Rotation",
             "group_ids": [101],
@@ -207,23 +235,23 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(ui, "_load_pickable_messages", new=AsyncMock(return_value=messages)):
             await ui.callback_autorotate(update, SimpleNamespace())
-        self.assertEqual(ui._ui_drafts[1]["message_ids"], ["message-1"])
+        self.assertEqual(ui._ui_drafts[(1, 101)]["message_ids"], ["message-1"])
 
         query.id = "message-all"
         query.data = "ar:101:ma:0"
         with patch.object(ui, "_load_pickable_messages", new=AsyncMock(return_value=messages)):
             await ui.callback_autorotate(update, SimpleNamespace())
-        self.assertEqual(ui._ui_drafts[1]["message_ids"], ["message-1", "message-2"])
+        self.assertEqual(ui._ui_drafts[(1, 101)]["message_ids"], ["message-1", "message-2"])
 
         query.id = "message-clear"
         query.data = "ar:101:mc:0"
         with patch.object(ui, "_load_pickable_messages", new=AsyncMock(return_value=messages)):
             await ui.callback_autorotate(update, SimpleNamespace())
-        self.assertEqual(ui._ui_drafts[1]["message_ids"], [])
+        self.assertEqual(ui._ui_drafts[(1, 101)]["message_ids"], [])
 
     async def test_group_picker_has_pagination_and_selection_counts(self):
         groups = [{"chat_id": index, "title": f"Group {index}"} for index in range(17)]
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "mode": "new",
             "name": "Rotation",
             "group_ids": [1, 2],
@@ -245,7 +273,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             {"_id": f"message-{index}", "type": "text", "text": f"saved {index}"}
             for index in range(17)
         ]
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "mode": "new",
             "name": "Rotation",
             "group_ids": [101],
@@ -276,8 +304,24 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(query.answer.await_args.kwargs["show_alert"])
         self.assertIn("Only the bot owner", query.answer.await_args.kwargs["text"])
 
+    async def test_unscoped_stale_callback_cannot_start_a_configuration(self):
+        query = SimpleNamespace(
+            id="stale-unscoped",
+            data="ar:start:configuration-id",
+            answer=AsyncMock(),
+        )
+        update = SimpleNamespace(
+            callback_query=query,
+            effective_user=SimpleNamespace(id=1),
+        )
+        with patch.object(ui.autorotate, "start_config", new=AsyncMock()) as start:
+            await ui.callback_autorotate(update, SimpleNamespace())
+        start.assert_not_awaited()
+        self.assertTrue(query.answer.await_args.kwargs["show_alert"])
+        self.assertIn("menu has expired", query.answer.await_args.kwargs["text"])
+
     async def test_draft_from_previous_account_cannot_be_applied_to_selected_account(self):
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "account_id": 101,
             "mode": "edit_groups",
             "config_id": "account-one-config",
@@ -297,9 +341,9 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(ui.account_manager, "selected_account_id", 202):
             await ui.callback_autorotate(update, SimpleNamespace())
-        self.assertNotIn(1, ui._ui_drafts)
-        self.assertTrue(query.answer.await_args.kwargs["show_alert"])
-        self.assertIn("belongs to another account", query.answer.await_args.kwargs["text"])
+        self.assertIn((1, 101), ui._ui_drafts)
+        self.assertNotIn((1, 202), ui._ui_drafts)
+        self.assertIn("This selection expired", query.edit_message_text.await_args.kwargs["text"])
 
     async def test_interval_button_updates_new_draft_before_confirmation(self):
         draft = {
@@ -309,7 +353,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             "message_ids": ["message-id"],
             "interval_seconds": 300,
         }
-        ui._ui_drafts[1] = draft
+        ui._ui_drafts[(1, 101)] = draft
         query = SimpleNamespace(
             id="interval",
             data="ar:101:is:10",
@@ -327,7 +371,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         summary.assert_awaited_once_with(query, draft)
 
     async def test_interval_button_forwards_selected_seconds_to_backend(self):
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "mode": "edit_interval",
             "config_id": "config-id",
             "group_ids": [101],
@@ -355,7 +399,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_five_second_interval_preset_is_saved_and_shown_in_summary(self):
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "mode": "edit_interval",
             "config_id": "config-id",
             "interval_seconds": 300,
@@ -395,12 +439,12 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Interval: 5 seconds", query.edit_message_text.await_args.kwargs["text"])
 
     async def test_custom_interval_below_ten_is_rejected_with_preset_guidance(self):
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "mode": "edit_interval",
             "config_id": "config-id",
             "interval_seconds": 300,
         }
-        ui._custom_interval_inputs[1] = {"chat_id": 1, "message_id": 55}
+        ui._set_custom_interval_input(1, {"chat_id": 1, "message_id": 55}, 101)
         update = SimpleNamespace(
             effective_user=SimpleNamespace(id=1),
             effective_message=SimpleNamespace(text="5", chat_id=1),
@@ -414,12 +458,12 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("choose the 5-second preset", error)
 
     async def test_custom_interval_input_is_saved_as_seconds(self):
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "mode": "edit_interval",
             "config_id": "config-id",
             "interval_seconds": 300,
         }
-        ui._custom_interval_inputs[1] = {"chat_id": 1, "message_id": 55}
+        ui._set_custom_interval_input(1, {"chat_id": 1, "message_id": 55}, 101)
         message = SimpleNamespace(text="47", chat_id=1)
         update = SimpleNamespace(
             effective_user=SimpleNamespace(id=1),
@@ -434,7 +478,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         edit.assert_awaited_once_with(
             "config-id", {"interval_seconds": 47}, account_id=101
         )
-        self.assertNotIn(1, ui._custom_interval_inputs)
+        self.assertNotIn((1, 101), ui._custom_interval_inputs)
 
     async def test_configuration_creation_persists_only_the_staged_selection(self):
         config = {"_id": "config-id"}
@@ -531,7 +575,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(rendered.index("second saved message"), rendered.index("first saved message"))
 
     async def test_configuration_edits_persist_groups_and_messages(self):
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "mode": "edit_groups",
             "config_id": "config-id",
             "group_ids": [202],
@@ -544,9 +588,9 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         ):
             await ui._save_group_edit(query, 1)
         self.assertEqual(edit.await_args.args[1], {"group_ids": [202]})
-        self.assertNotIn(1, ui._ui_drafts)
+        self.assertNotIn((1, 101), ui._ui_drafts)
 
-        ui._ui_drafts[1] = {
+        ui._ui_drafts[(1, 101)] = {
             "mode": "edit_messages",
             "config_id": "config-id",
             "group_ids": [202],
@@ -559,7 +603,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             await ui._save_message_edit(query, 1)
         self.assertEqual(edit.await_args.args[1], {"message_ids": ["two", "one"]})
         self.assertTrue(edit.await_args.kwargs["reset_rotation"])
-        self.assertNotIn(1, ui._ui_drafts)
+        self.assertNotIn((1, 101), ui._ui_drafts)
 
     async def test_callback_query_expiration_prevents_action_execution(self):
         query = SimpleNamespace(
@@ -572,7 +616,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             effective_user=SimpleNamespace(id=1),
         )
         await ui.callback_autorotate(update, SimpleNamespace())
-        self.assertNotIn(1, ui._ui_drafts)
+        self.assertNotIn((1, 101), ui._ui_drafts)
 
 
 if __name__ == "__main__":
