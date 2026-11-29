@@ -84,6 +84,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/debugpromo — Toggle live debug updates (on/off)\n"
         "/lastreport — Show the last promotion cycle report\n"
         "/logs — Show last 30 promotion events\n\n"
+        "💬 AutoReply\n"
+        "/autoreply — Configure account-specific automatic DM replies\n\n"
         "🚫 Inactive Groups\n"
         "/inactivegroups — Show all auto-deactivated groups with reason\n"
         "/reactivategroups — Reactivate all inactive groups\n"

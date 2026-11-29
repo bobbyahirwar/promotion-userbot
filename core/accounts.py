@@ -155,6 +155,21 @@ class AccountManager:
                 type(exc).__name__,
             )
 
+    @staticmethod
+    def _register_autoreply_updates(client: Client, account_id: int) -> None:
+        if not callable(getattr(client, "add_handler", None)):
+            return
+        try:
+            from core.autoreply import register_client_handler
+
+            register_client_handler(client, account_id)
+        except Exception as exc:
+            log.error(
+                "Could not register AutoReply updates for account %s (%s).",
+                account_id,
+                type(exc).__name__,
+            )
+
     async def _recover_account_promotion(self, account_id: int) -> None:
         from database import db as database
 
@@ -238,6 +253,7 @@ class AccountManager:
                 self.clients[account_id] = client
                 self.status[account_id] = "Connected"
                 self._register_membership_updates(client, account_id)
+                self._register_autoreply_updates(client, account_id)
             except Exception as exc:
                 self.status[account_id] = "Disconnected"
                 log.error(
@@ -383,6 +399,7 @@ class AccountManager:
                     self.clients[account_id] = client
                     self.status[account_id] = "Connected"
                     self._register_membership_updates(client, account_id)
+                    self._register_autoreply_updates(client, account_id)
                     registered = True
 
                 selection_warning = False
@@ -587,6 +604,7 @@ class AccountManager:
             self.clients[account_id] = client
             self.status[account_id] = "Connected"
             self._register_membership_updates(client, account_id)
+            self._register_autoreply_updates(client, account_id)
             await self._recover_account_promotion(account_id)
             return True
         except Exception:
