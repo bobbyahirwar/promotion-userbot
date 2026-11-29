@@ -1,4 +1,5 @@
 import asyncio
+import html
 import io
 import logging
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,7 @@ from pyrogram.errors import (
 )
 
 from config import OWNER_ID
+from core import promotion
 from core.promotion import _log_event
 from database import get_db
 from core.account_context import current_account_id
@@ -265,6 +267,30 @@ async def _send_private_test(bot, message: dict) -> None:
         )
     else:
         raise ValueError(f"Unsupported saved message type: {message_type!r}")
+
+
+def _decorate_group_message(
+    message: dict, symbols: tuple[str, str]
+) -> dict:
+    decorated = dict(message)
+    prefix, suffix = symbols
+    message_type = message.get("type")
+    if message_type == "text":
+        if message.get("html"):
+            decorated["html"] = (
+                f"{html.escape(prefix)} {message['html']} {html.escape(suffix)}"
+            )
+        else:
+            decorated["text"] = f"{prefix} {message['text']} {suffix}"
+    elif message_type in {"photo", "video"}:
+        if message.get("caption_html"):
+            decorated["caption_html"] = (
+                f"{html.escape(prefix)} {message['caption_html']} "
+                f"{html.escape(suffix)}"
+            )
+        elif message.get("caption"):
+            decorated["caption"] = f"{prefix} {message['caption']} {suffix}"
+    return decorated
 
 
 async def _download_media(
@@ -617,6 +643,8 @@ async def _run_group_cycle(
         )
 
     completed = set(config.get("pending_completed_group_ids", []))
+    used_variations = set()
+    group_variations = {}
     retry_after_by_group = dict(config.get("pending_group_retry_after", {}))
     groups = await db.groups.find({"chat_id": {"$in": pending_groups}}).to_list(len(pending_groups))
     group_by_id = {group["chat_id"]: group for group in groups}
@@ -631,7 +659,21 @@ async def _run_group_cycle(
 
     async def deliver_group(chat_id: int) -> str:
         try:
-            await _send_group(client, bot, chat_id, message, account_id)
+            symbols = group_variations.get(chat_id)
+            if symbols is None:
+                while True:
+                    symbols = promotion._select_decorative_symbols(symbol_count=3)
+                    if symbols not in used_variations:
+                        used_variations.add(symbols)
+                        break
+                group_variations[chat_id] = symbols
+            await _send_group(
+                client,
+                bot,
+                chat_id,
+                _decorate_group_message(message, symbols),
+                account_id,
+            )
         except FloodWait as exc:
             await _pause_after_wait(
                 config, int(exc.value), "FloodWait", bot, account_id, client

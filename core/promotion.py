@@ -56,16 +56,26 @@ _DECORATIVE_SYMBOLS = tuple("™®©=∆×÷π•|`~¥^°{}%✓<>*\"':;!?/)(+-&_
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _decorate_text(text: str, used_variations: set | None = None) -> str:
-    """Return text with a random 1-3 symbol prefix and suffix."""
+def _select_decorative_symbols(
+    used_variations: set | None = None,
+    symbol_count: int | None = None,
+) -> tuple[str, str]:
+    """Select a prefix and suffix, avoiding pairs already used in this cycle."""
     for _ in range(10):
-        prefix = "".join(random.choices(_DECORATIVE_SYMBOLS, k=random.randint(1, 3)))
-        suffix = "".join(random.choices(_DECORATIVE_SYMBOLS, k=random.randint(1, 3)))
+        count = symbol_count if symbol_count is not None else random.randint(1, 3)
+        prefix = "".join(random.choices(_DECORATIVE_SYMBOLS, k=count))
+        suffix = "".join(random.choices(_DECORATIVE_SYMBOLS, k=count))
         combination = (prefix, suffix)
         if used_variations is None or combination not in used_variations:
             if used_variations is not None:
                 used_variations.add(combination)
-            break
+            return combination
+    return combination
+
+
+def _decorate_text(text: str, used_variations: set | None = None) -> str:
+    """Return text with a random 1-3 symbol prefix and suffix."""
+    prefix, suffix = _select_decorative_symbols(used_variations)
     return f"{prefix} {text} {suffix}"
 
 

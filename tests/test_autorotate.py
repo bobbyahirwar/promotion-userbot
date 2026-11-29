@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import html
 import io
 import os
 import unittest
@@ -260,12 +261,11 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(
-            sends,
-            [
-                (101, 101, -10055, "Shreya message"),
-                (202, 202, -10055, "Reporter message"),
-            ],
+            [entry[:3] for entry in sends],
+            [(101, 101, -10055), (202, 202, -10055)],
         )
+        self.assertIn("Shreya message", sends[0][3])
+        self.assertIn("Reporter message", sends[1][3])
         self.assertEqual(len(databases[101].promotion_logs.documents), 2)
         self.assertEqual(len(databases[202].promotion_logs.documents), 2)
 
@@ -463,6 +463,83 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
                 (202, second["_id"]),
             ],
         )
+
+    async def test_group_rotation_decorates_each_group_without_changing_saved_html(self):
+        first = {
+            "_id": ObjectId(),
+            "type": "text",
+            "text": "first",
+            "html": "<b>first</b>",
+        }
+        second = {
+            "_id": ObjectId(),
+            "type": "text",
+            "text": "second",
+            "html": "<i>second</i>",
+        }
+        for message in (first, second):
+            await self.db.messages.insert_one(message)
+        group_ids = [101, 202, 303]
+        for chat_id in group_ids:
+            await self.db.groups.insert_one({"chat_id": chat_id, "title": str(chat_id)})
+        config = await autorotate.create_config("decorated-group-rotation")
+        await autorotate.edit_config(
+            str(config["_id"]),
+            {
+                "group_ids": group_ids,
+                "message_ids": [first["_id"], second["_id"]],
+                "interval_seconds": 10,
+            },
+            reset_rotation=True,
+        )
+
+        config = await autorotate.get_config(str(config["_id"]))
+        await autorotate._run_group_cycle(config, object(), [first, second])
+        config = await autorotate.get_config(str(config["_id"]))
+        await autorotate._run_group_cycle(config, object(), [first, second])
+
+        sent = self.client.send_message.await_args_list
+        self.assertEqual(len(sent), 6)
+        for cycle, original in enumerate(("<b>first</b>", "<i>second</i>")):
+            cycle_sends = sent[cycle * 3:(cycle + 1) * 3]
+            combinations = set()
+            for call in cycle_sends:
+                self.assertEqual(call.kwargs["parse_mode"], "html")
+                formatted = call.args[1]
+                prefix, remainder = html.unescape(formatted).split(" ", 1)
+                content, suffix = remainder.rsplit(" ", 1)
+                self.assertEqual(len(prefix), 3)
+                self.assertEqual(content, original)
+                self.assertEqual(len(suffix), 3)
+                combinations.add((prefix, suffix))
+            self.assertEqual(len(combinations), 3)
+
+        persisted = await self.db.messages.find().to_list(None)
+        self.assertEqual(persisted, [first, second])
+
+    async def test_group_html_decoration_escapes_symbols_without_mutating_message(self):
+        message = {"type": "text", "text": "saved", "html": "<b>saved</b>"}
+        photo = {
+            "type": "photo",
+            "file_id": "photo",
+            "caption": "saved caption",
+            "caption_html": "<b>saved caption</b>",
+        }
+
+        decorated = autorotate._decorate_group_message(
+            message, ("<&>", ">&<")
+        )
+        decorated_photo = autorotate._decorate_group_message(
+            photo, ("<&>", ">&<")
+        )
+
+        self.assertEqual(decorated["html"], "&lt;&amp;&gt; <b>saved</b> &gt;&amp;&lt;")
+        self.assertEqual(message["html"], "<b>saved</b>")
+        self.assertEqual(
+            decorated_photo["caption_html"],
+            "&lt;&amp;&gt; <b>saved caption</b> &gt;&amp;&lt;",
+        )
+        self.assertEqual(photo["caption_html"], "<b>saved caption</b>")
 
     async def test_group_delivery_failure_does_not_skip_other_selected_groups(self):
         message = {"_id": ObjectId(), "type": "text", "text": "saved"}
