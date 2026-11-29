@@ -120,7 +120,7 @@ async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🛡 Safety Status\n"
             "Failure Rate Protection: ACTIVE\n"
             f"Threshold: {f'{safety_threshold * 100:.0f}%' if safety_threshold is not None else '50%'}\n"
-            f"Last Cycle: {((safety_failure_rate * 100) if safety_failure_rate is not None else 0):.0f}%\n"
+            f"Last Cycle: {((safety_failure_rate * 100) if safety_failure_rate is not None else 0):.2f}%\n"
             "Status: PAUSED"
         )
     else:

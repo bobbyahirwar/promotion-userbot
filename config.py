@@ -42,8 +42,8 @@ PROMOTION_DECORATIVE_VARIATION = os.getenv(
 # Promotion safety settings use built-in defaults so Render does not need any
 # new environment variables for these protections. Keep the existing required
 # app env vars unchanged.
-PROMOTION_MIN_DELAY_SECONDS = 15
-PROMOTION_MAX_DELAY_SECONDS = 30
+PROMOTION_MIN_DELAY_SECONDS = 8
+PROMOTION_MAX_DELAY_SECONDS = 12
 PROMOTION_COOLDOWN_SECONDS = 1800
 PROMOTION_MAX_CONSECUTIVE_ERRORS = 5
 PROMOTION_MAX_FAILURE_RATE = 0.50

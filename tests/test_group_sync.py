@@ -1,6 +1,7 @@
 import asyncio
 import os
 import unittest
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -581,6 +582,254 @@ class GroupSyncTests(unittest.IsolatedAsyncioTestCase):
             logs_text = reply_text.await_args.args[0]
             self.assertIn("Shreya group", logs_text)
             self.assertIn("Reporter group", logs_text)
+
+
+class PromotionSafetyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.raw = _Database()
+
+    async def _run_cycle(
+        self,
+        group_results,
+        duplicate_chat_ids=(),
+        initial_cursor=0,
+        initial_stats=None,
+    ):
+        account_id = 101
+        chat_ids = list(group_results)
+        db = AccountDatabase(self.raw, account_id)
+        self.raw["account_messages"].documents.append({
+            "account_id": account_id,
+            "type": "text",
+            "text": "private message contents",
+        })
+        self.raw["account_groups"].documents.extend(
+            {"account_id": account_id, "chat_id": chat_id}
+            for chat_id in chat_ids
+        )
+        self.raw["account_groups"].documents.extend(
+            {"account_id": account_id, "chat_id": chat_id}
+            for chat_id in duplicate_chat_ids
+        )
+        if initial_cursor:
+            await db.state.update_one(
+                {"key": "promotion_group_cursor"},
+                {"$set": {"value": initial_cursor}},
+                upsert=True,
+            )
+            await db.state.update_one(
+                {"key": "promotion_cycle_stats"},
+                {"$set": {"value": initial_stats}},
+                upsert=True,
+            )
+
+        events = []
+        client = SimpleNamespace(
+            get_chat=AsyncMock(
+                side_effect=lambda chat_id: SimpleNamespace(title=str(chat_id))
+            )
+        )
+
+        async def check_eligibility(_db, group, _account_id, _client):
+            result = group_results[group["chat_id"]]
+            if result == "eligibility_error":
+                raise RuntimeError("private message contents must not be logged")
+            if result in {"successful", "failed"}:
+                return "eligible", ""
+            if result == "skipped":
+                return "skipped", "Account lacks posting permissions"
+            return "inactive", "PeerIdInvalid"
+
+        async def send(_client, _bot, chat_id, _message, _variations):
+            if group_results[chat_id] == "failed":
+                raise RuntimeError("simulated Telegram send failure")
+
+        async def stop_after_cycle(_db, _index):
+            promotion._running[account_id] = False
+
+        async def log_event(_db, event):
+            events.append(event.copy())
+
+        patches = (
+            patch("core.promotion.get_db", return_value=db),
+            patch("core.promotion._start_continuous_runtime", new=AsyncMock()),
+            patch("core.promotion._get_promotion_rest_until", new=AsyncMock(return_value=None)),
+            patch("core.promotion._get_continuous_runtime_seconds", new=AsyncMock(return_value=0)),
+            patch("core.promotion._get_long_floodwait_resume_until", new=AsyncMock(return_value=None)),
+            patch("core.promotion._has_active_cooldown", new=AsyncMock(return_value=False)),
+            patch("core.promotion._is_debug_mode", new=AsyncMock(return_value=False)),
+            patch("core.promotion._get_consecutive_error_count", new=AsyncMock(return_value=0)),
+            patch("core.promotion._get_current_message_index", new=AsyncMock(return_value=0)),
+            patch("core.promotion._set_current_message_index", side_effect=stop_after_cycle),
+            patch("core.promotion._set_consecutive_error_count", new=AsyncMock()),
+            patch("core.promotion._check_group_eligibility", side_effect=check_eligibility),
+            patch("core.promotion._inc_stat", new=AsyncMock()),
+            patch("core.promotion._set_stat", new=AsyncMock()),
+            patch("core.promotion._log_event", side_effect=log_event),
+            patch("core.promotion._trigger_error_pause", new=AsyncMock()),
+            patch("handlers.blacklist.get_blacklisted_ids", new=AsyncMock(return_value=set())),
+            patch("handlers.inactive_groups.get_inactive_ids", new=AsyncMock(return_value=set())),
+            patch("core.promotion.random.uniform", return_value=0),
+        )
+        with ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            send_one = stack.enter_context(
+                patch("core.promotion._send_one", side_effect=send)
+            )
+            safety_pause = stack.enter_context(
+                patch("core.promotion._trigger_safety_pause", new=AsyncMock())
+            )
+            promotion._running[account_id] = True
+            try:
+                diagnostics_context = (
+                    self.assertLogs("core.promotion", level="INFO")
+                    if "skipped" in group_results.values()
+                    else nullcontext(SimpleNamespace(output=[]))
+                )
+                with diagnostics_context as diagnostics:
+                    await promotion._run_account_loop(object(), account_id, client)
+            finally:
+                promotion._running.pop(account_id, None)
+
+        return events, diagnostics.output, safety_pause, send_one
+
+    def test_failure_rate_uses_only_actual_send_attempts(self):
+        rate = promotion._cycle_failure_rate(18, 1)
+
+        self.assertAlmostEqual(rate, 1 / 19)
+        self.assertEqual(f"{rate * 100:.2f}%", "5.26%")
+
+    async def test_skipped_groups_are_counted_once_and_do_not_trigger_pause(self):
+        results = {
+            **{chat_id: "successful" for chat_id in range(1000, 1018)},
+            1018: "failed",
+            **{chat_id: "skipped" for chat_id in range(1019, 1031)},
+        }
+        duplicates = [1000, 1018, 1019]
+
+        events, diagnostics, safety_pause, send_one = await self._run_cycle(
+            results, duplicates
+        )
+
+        cycle_end = next(event for event in events if event["type"] == "cycle_end")
+        group_events = [event for event in events if event["type"] == "group_result"]
+        self.assertEqual(cycle_end["total_groups"], 31)
+        self.assertEqual(cycle_end["successful"], 18)
+        self.assertEqual(cycle_end["failed"], 1)
+        self.assertEqual(cycle_end["skipped"], 12)
+        self.assertEqual(cycle_end["deactivated"], 0)
+        self.assertEqual(
+            cycle_end["successful"] + cycle_end["failed"] + cycle_end["skipped"],
+            cycle_end["total_groups"],
+        )
+        self.assertEqual(len(group_events), 31)
+        self.assertEqual(send_one.await_count, 19)
+        safety_pause.assert_not_awaited()
+        self.assertIn("Account lacks posting permissions", "\n".join(diagnostics))
+        self.assertNotIn("private message contents", "\n".join(diagnostics))
+
+    async def test_deactivated_groups_do_not_increase_failure_rate(self):
+        results = {
+            **{chat_id: "successful" for chat_id in range(2000, 2018)},
+            2018: "failed",
+            **{chat_id: "inactive" for chat_id in range(2019, 2031)},
+        }
+
+        events, _diagnostics, safety_pause, _send_one = await self._run_cycle(results)
+
+        cycle_end = next(event for event in events if event["type"] == "cycle_end")
+        self.assertEqual(cycle_end["deactivated"], 12)
+        self.assertEqual(cycle_end["failed"], 1)
+        self.assertEqual(promotion._cycle_failure_rate(
+            cycle_end["successful"], cycle_end["failed"]
+        ), 1 / 19)
+        safety_pause.assert_not_awaited()
+
+    async def test_pre_send_errors_are_skips_not_failed_sends(self):
+        results = {
+            **{chat_id: "successful" for chat_id in range(2500, 2518)},
+            2518: "failed",
+            **{chat_id: "eligibility_error" for chat_id in range(2519, 2531)},
+        }
+
+        events, diagnostics, safety_pause, send_one = await self._run_cycle(results)
+
+        cycle_end = next(event for event in events if event["type"] == "cycle_end")
+        self.assertEqual(cycle_end["successful"], 18)
+        self.assertEqual(cycle_end["failed"], 1)
+        self.assertEqual(cycle_end["skipped"], 12)
+        self.assertEqual(send_one.await_count, 19)
+        self.assertNotIn("private message contents", "\n".join(diagnostics))
+        safety_pause.assert_not_awaited()
+
+    async def test_genuine_failure_rate_above_threshold_still_pauses(self):
+        results = {
+            **{chat_id: "successful" for chat_id in range(3000, 3004)},
+            **{chat_id: "failed" for chat_id in range(3004, 3010)},
+            3010: "skipped",
+        }
+
+        with patch(
+            "core.promotion.PROMOTION_MAX_CONSECUTIVE_ERRORS", 100
+        ):
+            _events, _diagnostics, safety_pause, _send_one = await self._run_cycle(
+                results
+            )
+
+        safety_pause.assert_awaited_once()
+        summary = safety_pause.await_args.args[1]
+        self.assertEqual(summary["failure_rate"], 0.6)
+        self.assertEqual(summary["failure_rate_display"], "60.00%")
+
+    async def test_resumed_cycle_does_not_retry_or_recount_completed_groups(self):
+        results = {
+            4000: "successful",
+            **{chat_id: "successful" for chat_id in range(4001, 4009)},
+            4009: "failed",
+        }
+
+        events, _diagnostics, safety_pause, send_one = await self._run_cycle(
+            results,
+            initial_cursor=1,
+            initial_stats={
+                "successful": 1,
+                "failed": 0,
+                "skipped": 0,
+                "deactivated": 0,
+            },
+        )
+
+        cycle_end = next(event for event in events if event["type"] == "cycle_end")
+        self.assertEqual(cycle_end["successful"], 9)
+        self.assertEqual(cycle_end["failed"], 1)
+        self.assertEqual(cycle_end["total_groups"], 10)
+        self.assertEqual(send_one.await_count, 9)
+        safety_pause.assert_not_awaited()
+
+    async def test_promotion_state_remains_isolated_between_accounts(self):
+        first = AccountDatabase(self.raw, 101)
+        second = AccountDatabase(self.raw, 202)
+
+        await first.state.update_one(
+            {"key": "promotion_cycle_stats"},
+            {"$set": {"value": {"successful": 18, "failed": 1}}},
+            upsert=True,
+        )
+        await second.state.update_one(
+            {"key": "promotion_cycle_stats"},
+            {"$set": {"value": {"successful": 2, "failed": 3}}},
+            upsert=True,
+        )
+
+        self.assertEqual(
+            (await first.state.find_one({"key": "promotion_cycle_stats"}))["value"],
+            {"successful": 18, "failed": 1},
+        )
+        self.assertEqual(
+            (await second.state.find_one({"key": "promotion_cycle_stats"}))["value"],
+            {"successful": 2, "failed": 3},
+        )
 
 
 class PromotionDashboardTests(unittest.IsolatedAsyncioTestCase):

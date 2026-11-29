@@ -232,6 +232,21 @@ def _normalize_datetime(dt) -> datetime | None:
     return None
 
 
+def _cycle_failure_rate(successful: int, failed: int) -> float:
+    attempted_sends = successful + failed
+    return failed / attempted_sends if attempted_sends else 0.0
+
+
+def _should_pause_for_failure_rate(
+    total_groups: int, successful: int, failed: int
+) -> bool:
+    return (
+        total_groups >= PROMOTION_MIN_GROUPS_FOR_FAILURE_RATE
+        and total_groups > 0
+        and _cycle_failure_rate(successful, failed) >= PROMOTION_MAX_FAILURE_RATE
+    )
+
+
 async def _get_consecutive_error_count(db) -> int:
     """Return the persisted consecutive temporary-error counter."""
     doc = await db.state.find_one({"key": "promotion_consecutive_errors"})
@@ -855,11 +870,15 @@ async def _run_account_loop(bot, account_id: int, client):
         blacklisted = await get_blacklisted_ids()
         inactive    = await get_inactive_ids()
         excluded    = blacklisted | inactive
-        active_groups = [
-            group for group in groups
-            if group["chat_id"] not in excluded
-            and group.get("active") is not False
-        ]
+        active_groups = []
+        seen_chat_ids = set()
+        for group in groups:
+            chat_id = group["chat_id"]
+            if chat_id in seen_chat_ids:
+                continue
+            seen_chat_ids.add(chat_id)
+            if chat_id not in excluded and group.get("active") is not False:
+                active_groups.append(group)
 
         total_groups = len(active_groups)
         if total_groups == 0:
@@ -960,6 +979,7 @@ async def _run_account_loop(bot, account_id: int, client):
             # "ok" | "skipped" | "failed" | "inactive"
             group_result = "ok"
             error_detail = ""
+            send_attempted = False
 
             try:
                 eligibility, eligibility_detail = await _check_group_eligibility(
@@ -972,8 +992,8 @@ async def _run_account_loop(bot, account_id: int, client):
                 elif eligibility == "skipped":
                     group_result = "skipped"
                     error_detail = eligibility_detail
-                    skipped += 1
                 else:
+                    send_attempted = True
                     await _send_one(client, bot, chat_id, current_msg, used_variations)
                     await _inc_stat(db, "total_sent")
 
@@ -988,9 +1008,19 @@ async def _run_account_loop(bot, account_id: int, client):
                 print(f"FloodWait received: {wait_seconds} seconds")
                 print(f"Promotion paused at group {i + 1}/{total_groups}")
                 
-                await _inc_stat(db, "total_failed")
-                group_result = "failed"
-                failed += 1
+                if send_attempted:
+                    await _inc_stat(db, "total_failed")
+                    group_result = "failed"
+                    failed += 1
+                else:
+                    group_result = "skipped"
+                    skipped += 1
+                    log.info(
+                        "Promotion group skipped account_id=%s chat_id=%s reason=%s",
+                        account_id,
+                        chat_id,
+                        error_detail,
+                    )
 
                 # Set next cursor position to the NEXT group (i + 1)
                 # This ensures we do NOT retry the failed group immediately, and do NOT restart from group 1.
@@ -1052,13 +1082,20 @@ async def _run_account_loop(bot, account_id: int, client):
                     upsert=True,
                 )
                 error_detail = f"SlowmodeWait {wait_time} seconds"
-                print(f"  ⚠️  SlowmodeWait {wait_time}s on {name} — counting as temporary failure")
-                await _inc_stat(db, "total_failed")
-                group_result = "failed"
-                failed += 1
-                consecutive_error_count += 1
-                await _set_consecutive_error_count(db, consecutive_error_count)
-                if consecutive_error_count >= PROMOTION_MAX_CONSECUTIVE_ERRORS:
+                if send_attempted:
+                    print(f"  ⚠️  SlowmodeWait {wait_time}s on {name} — counting as temporary failure")
+                    await _inc_stat(db, "total_failed")
+                    group_result = "failed"
+                    failed += 1
+                    consecutive_error_count += 1
+                    await _set_consecutive_error_count(db, consecutive_error_count)
+                else:
+                    group_result = "skipped"
+                    error_detail += " before sending"
+                if (
+                    send_attempted
+                    and consecutive_error_count >= PROMOTION_MAX_CONSECUTIVE_ERRORS
+                ):
                     next_cursor = i + 1
                     await db.state.update_one(
                         {"key": "promotion_group_cursor"},
@@ -1091,7 +1128,6 @@ async def _run_account_loop(bot, account_id: int, client):
                 # Permission failures are skipped but may be resolved by an owner.
                 error_detail = type(e).__name__
                 group_result = "skipped"
-                skipped += 1
 
             except _MEMBERSHIP_ERRORS as e:
                 error_detail = type(e).__name__
@@ -1116,14 +1152,21 @@ async def _run_account_loop(bot, account_id: int, client):
                     group_result = "inactive"
                     deactivated += 1
                 else:
-                    error_detail = f"ValueError: {e}"
-                    print(f"  ⚠️  ValueError on {name}: {e} — counting as temporary failure")
-                    await _inc_stat(db, "total_failed")
-                    group_result = "failed"
-                    failed += 1
-                    consecutive_error_count += 1
-                    await _set_consecutive_error_count(db, consecutive_error_count)
-                    if consecutive_error_count >= PROMOTION_MAX_CONSECUTIVE_ERRORS:
+                    if send_attempted:
+                        error_detail = f"ValueError: {e}"
+                        print(f"  ⚠️  ValueError on {name}: {e} — counting as temporary failure")
+                        await _inc_stat(db, "total_failed")
+                        group_result = "failed"
+                        failed += 1
+                        consecutive_error_count += 1
+                        await _set_consecutive_error_count(db, consecutive_error_count)
+                    else:
+                        error_detail = "Pre-send eligibility check failed (ValueError)"
+                        group_result = "skipped"
+                    if (
+                        send_attempted
+                        and consecutive_error_count >= PROMOTION_MAX_CONSECUTIVE_ERRORS
+                    ):
                         next_cursor = i + 1
                         await db.state.update_one(
                             {"key": "promotion_group_cursor"},
@@ -1154,14 +1197,21 @@ async def _run_account_loop(bot, account_id: int, client):
 
             except Exception as e:
                 # Temporary (network, timeout, unknown) — do NOT deactivate.
-                error_detail = f"{type(e).__name__}: {e}"
-                print(f"  ⚠️  Temporary error on {name}: {e} — counting as temporary failure")
-                await _inc_stat(db, "total_failed")
-                group_result = "failed"
-                failed += 1
-                consecutive_error_count += 1
-                await _set_consecutive_error_count(db, consecutive_error_count)
-                if consecutive_error_count >= PROMOTION_MAX_CONSECUTIVE_ERRORS:
+                if send_attempted:
+                    error_detail = f"{type(e).__name__}: {e}"
+                    print(f"  ⚠️  Temporary error on {name}: {e} — counting as temporary failure")
+                    await _inc_stat(db, "total_failed")
+                    group_result = "failed"
+                    failed += 1
+                    consecutive_error_count += 1
+                    await _set_consecutive_error_count(db, consecutive_error_count)
+                else:
+                    error_detail = f"Pre-send eligibility check failed ({type(e).__name__})"
+                    group_result = "skipped"
+                if (
+                    send_attempted
+                    and consecutive_error_count >= PROMOTION_MAX_CONSECUTIVE_ERRORS
+                ):
                     next_cursor = i + 1
                     await db.state.update_one(
                         {"key": "promotion_group_cursor"},
@@ -1209,6 +1259,14 @@ async def _run_account_loop(bot, account_id: int, client):
             else:
                 status_emoji = "❌ Failed"
                 label        = "Failed (temporary)"
+
+            if group_result == "skipped":
+                log.info(
+                    "Promotion group skipped account_id=%s chat_id=%s reason=%s",
+                    account_id,
+                    chat_id,
+                    error_detail or "unspecified",
+                )
 
             # Advance cursor and save cycle progress in state
             next_cursor = i + 1
@@ -1295,15 +1353,11 @@ async def _run_account_loop(bot, account_id: int, client):
         await _set_stat(db, "last_promotion_time",
                         datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
 
-        # Safety circuit-breaker: only evaluate the cycle failure rate against
-        # groups actually attempted in this cycle, not against already-excluded
-        # groups that were filtered out before the loop started.
-        failure_rate = (failed + skipped + deactivated) / total_groups if total_groups else 0.0
-        cycle_failure_threshold = PROMOTION_MAX_FAILURE_RATE
-        should_pause_for_failure_rate = (
-            total_groups >= PROMOTION_MIN_GROUPS_FOR_FAILURE_RATE
-            and total_groups > 0
-            and failure_rate >= cycle_failure_threshold
+        # Skips and deactivations are not sending attempts and do not affect
+        # the safety circuit-breaker denominator.
+        failure_rate = _cycle_failure_rate(successful, failed)
+        should_pause_for_failure_rate = _should_pause_for_failure_rate(
+            total_groups, successful, failed
         )
 
         if should_pause_for_failure_rate:
@@ -1315,7 +1369,7 @@ async def _run_account_loop(bot, account_id: int, client):
                 "skipped": skipped,
                 "deactivated": deactivated,
                 "failure_rate": failure_rate,
-                "failure_rate_display": f"{failure_rate * 100:.0f}%",
+                "failure_rate_display": f"{failure_rate * 100:.2f}%",
                 "reason": "Cycle failure rate exceeded threshold",
             }
             await _trigger_safety_pause(db, cycle_summary, bot)
