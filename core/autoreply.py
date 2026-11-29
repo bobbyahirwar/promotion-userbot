@@ -11,6 +11,7 @@ from database import get_db
 log = logging.getLogger(__name__)
 
 _SETTINGS_KEY = "autoreply"
+_HANDLER_GROUP = 1
 
 
 def pyrogram_html(text: str) -> str:
@@ -67,16 +68,25 @@ async def on_private_message(client, message, account_id: int) -> None:
         if message.outgoing or message.service:
             return
 
+        log.info("AutoReply received an incoming private DM for account %s.", account_id)
         sender = message.from_user
         if not sender or sender.is_bot or int(sender.id) == int(account_id):
             return
 
         settings = await get_settings(account_id)
-        if settings.get("enabled") is not True:
+        enabled = settings.get("enabled") is True
+        reply_text = settings.get("reply_text")
+        has_reply = isinstance(reply_text, str) and bool(reply_text)
+        log.info(
+            "AutoReply configuration for account %s: enabled=%s, reply_message_found=%s.",
+            account_id,
+            enabled,
+            has_reply,
+        )
+        if not enabled:
             return
 
-        reply_text = settings.get("reply_text")
-        if not isinstance(reply_text, str) or not reply_text:
+        if not has_reply:
             return
 
         reply_html = settings.get("reply_html")
@@ -92,6 +102,7 @@ async def on_private_message(client, message, account_id: int) -> None:
                 text=reply_text,
                 parse_mode=None,
             )
+        log.info("AutoReply successfully sent a reply for account %s.", account_id)
     except FloodWait as exc:
         log.warning(
             "AutoReply for account %s was rate-limited by Telegram for %s seconds; "
@@ -105,7 +116,12 @@ async def on_private_message(client, message, account_id: int) -> None:
 
 def register_client_handler(client, account_id: int) -> None:
     """Register one account-bound listener on a connected Pyrogram client."""
-    if getattr(client, "_autoreply_handler_registered", False):
+    registered_account_id = getattr(client, "_autoreply_account_id", None)
+    if registered_account_id is not None:
+        if int(registered_account_id) != int(account_id):
+            raise RuntimeError(
+                "AutoReply handler is already bound to a different Telegram account."
+            )
         return
     if not callable(getattr(client, "add_handler", None)):
         return
@@ -113,5 +129,6 @@ def register_client_handler(client, account_id: int) -> None:
     async def handle_message(_client, message):
         await on_private_message(_client, message, int(account_id))
 
-    client.add_handler(MessageHandler(handle_message))
-    client._autoreply_handler_registered = True
+    client.add_handler(MessageHandler(handle_message), group=_HANDLER_GROUP)
+    client._autoreply_account_id = int(account_id)
+    log.info("Registered AutoReply handler for account %s.", account_id)

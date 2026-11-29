@@ -163,11 +163,10 @@ class AccountManager:
             from core.autoreply import register_client_handler
 
             register_client_handler(client, account_id)
-        except Exception as exc:
-            log.error(
-                "Could not register AutoReply updates for account %s (%s).",
+        except Exception:
+            log.exception(
+                "Could not register AutoReply updates for account %s.",
                 account_id,
-                type(exc).__name__,
             )
 
     async def _recover_account_promotion(self, account_id: int) -> None:

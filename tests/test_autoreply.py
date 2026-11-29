@@ -203,8 +203,8 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.handlers = []
 
-            def add_handler(self, handler):
-                self.handlers.append(handler)
+            def add_handler(self, handler, group=0):
+                self.handlers.append((handler, group))
 
         await autoreply.set_reply_message(101, "First account", "First account")
         await autoreply.set_enabled(101, True)
@@ -212,6 +212,8 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
         autoreply.register_client_handler(client, 101)
         autoreply.register_client_handler(client, 101)
         self.assertEqual(len(client.handlers), 1)
+        handler, group = client.handlers[0]
+        self.assertEqual(group, 1)
         message = SimpleNamespace(
             chat=SimpleNamespace(type=ChatType.PRIVATE, id=500),
             from_user=SimpleNamespace(id=500, is_bot=False),
@@ -219,7 +221,7 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
             service=None,
         )
         send_message = AsyncMock()
-        await client.handlers[0].callback(
+        await handler.callback(
             SimpleNamespace(send_message=send_message),
             message,
         )
@@ -227,6 +229,40 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
             chat_id=500,
             text="First account",
             parse_mode="html",
+        )
+
+    async def test_registered_handlers_use_each_accounts_configuration(self):
+        await autoreply.set_reply_message(101, "First account", "First account")
+        await autoreply.set_enabled(101, True)
+        await autoreply.set_reply_message(202, "Second account", "Second account")
+        await autoreply.set_enabled(202, True)
+
+        class FakeClient:
+            def __init__(self):
+                self.handlers = []
+                self.send_message = AsyncMock()
+
+            def add_handler(self, handler, group=0):
+                self.handlers.append(handler)
+
+        clients = [FakeClient(), FakeClient()]
+        for account_id, client in zip((101, 202), clients):
+            autoreply.register_client_handler(client, account_id)
+
+        message = SimpleNamespace(
+            chat=SimpleNamespace(type=ChatType.PRIVATE, id=500),
+            from_user=SimpleNamespace(id=500, is_bot=False),
+            outgoing=False,
+            service=None,
+        )
+        for client in clients:
+            await client.handlers[0].callback(client, message)
+
+        clients[0].send_message.assert_awaited_once_with(
+            chat_id=500, text="First account", parse_mode="html"
+        )
+        clients[1].send_message.assert_awaited_once_with(
+            chat_id=500, text="Second account", parse_mode="html"
         )
 
     async def test_command_opens_account_picker_and_message_update_is_account_scoped(self):
