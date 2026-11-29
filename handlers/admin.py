@@ -19,6 +19,9 @@ def owner_only(handler):
             "cmd_status",
             "cmd_startpromo",
             "cmd_stoppromo",
+            "cmd_lastreport",
+            "cmd_logs",
+            "cmd_autorotate",
         }:
             await handler(update, context)
             return
@@ -75,9 +78,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/addblacklist <number|id> — Add a group to the blacklist\n"
         "/removeblacklist <number> — Remove a group from the blacklist\n\n"
         "📣 Promotion\n"
-        "/autorotate — Configure multi-group saved-message rotation\n"
-        "/startpromo — Start automatic promotion\n"
-        "/stoppromo — Stop automatic promotion\n"
+        "/autorotate — Select an account and manage message rotation\n"
+        "/startpromo — Open the account-specific Promotion manager\n"
+        "/stoppromo — Open the account-specific Promotion manager\n"
         "/debugpromo — Toggle live debug updates (on/off)\n"
         "/lastreport — Show the last promotion cycle report\n"
         "/logs — Show last 30 promotion events\n\n"

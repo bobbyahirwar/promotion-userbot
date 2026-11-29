@@ -109,7 +109,10 @@ def register_membership_updates(client, account_id: int) -> None:
     client._membership_updates_registered = True
 
 
-async def sync_joined_groups() -> tuple[int, int, int, int, int]:
+async def sync_joined_groups(
+    client=None,
+    account_id: int | None = None,
+) -> tuple[int, int, int, int, int]:
     """
     Iterate every userbot dialog and upsert groups/supergroups into MongoDB.
 
@@ -128,7 +131,19 @@ async def sync_joined_groups() -> tuple[int, int, int, int, int]:
         skipped       — dialogs that are not a group or supergroup
         reactivated   — groups cleared from membership-related inactivity
     """
-    db = get_db()
+    if account_id is not None:
+        with account_context(account_id):
+            return await _sync_joined_groups(client, account_id)
+    return await _sync_joined_groups(client, None)
+
+
+async def _sync_joined_groups(client, account_id) -> tuple[int, int, int, int, int]:
+    db = get_db(account_id)
+    if client is None and account_id is not None:
+        from core.accounts import account_manager
+
+        client = account_manager.get_client(account_id)
+    group_client = userbot if client is None else client
 
     total_scanned = 0
     added = 0
@@ -137,7 +152,7 @@ async def sync_joined_groups() -> tuple[int, int, int, int, int]:
     reactivated = 0
 
     joined_chats = []
-    async for dialog in userbot.get_dialogs():
+    async for dialog in group_client.get_dialogs():
         total_scanned += 1
         chat = dialog.chat
 

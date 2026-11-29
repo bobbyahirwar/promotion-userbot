@@ -1,7 +1,6 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
-
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -57,11 +56,13 @@ async def _reply(update: Update, text: str) -> None:
 
 
 def _button(text: str, action: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text, callback_data=f"ar:{action}")
+    return InlineKeyboardButton(text, callback_data=_callback(action))
 
 
 def _callback(action: str, *parts) -> str:
-    return ":".join(("ar", action, *(str(part) for part in parts)))
+    account_id = current_account_id() or account_manager.selected_account_id
+    prefix = ("ar", str(account_id), action) if account_id is not None else ("ar", action)
+    return ":".join((*prefix, *(str(part) for part in parts)))
 
 
 def _keyboard(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
@@ -92,6 +93,13 @@ async def _edit_query(query, text: str, reply_markup=None) -> None:
 def _owner_id(update: Update) -> int | None:
     user = getattr(update, "effective_user", None) or getattr(update, "from_user", None)
     return user.id if user else None
+
+
+def _ui_account_id() -> int:
+    account_id = current_account_id() or account_manager.selected_account_id
+    if account_id is None:
+        raise RuntimeError("Select a Telegram account before managing AutoRotate.")
+    return int(account_id)
 
 
 def _interval_label(seconds: int) -> str:
@@ -133,13 +141,63 @@ def _row_label(text: str, limit: int = 36) -> str:
 
 
 async def _show_home(query, text: str = "Auto Message Rotation") -> None:
+    account_id = current_account_id()
+    if account_id is not None:
+        db = get_db(account_id)
+        records = await account_manager.list_accounts()
+        account = next(
+            (item for item in records if int(item["account_id"]) == account_id),
+            None,
+        )
+        name = (account or {}).get("name") or str(account_id)
+        client = account_manager.clients.get(account_id)
+        connection = "Connected" if client and client.is_connected else "Disconnected"
+        running = await db.autorotate_configs.count_documents({"status": "running"})
+        groups = await db.groups.count_documents({})
+        messages = await db.messages.count_documents({})
+        text = (
+            f"{text}\n\nAccount: {name} ({account_id})\n"
+            f"Connection: {connection}\n"
+            f"Synced groups: {groups}\nSaved messages: {messages}\n"
+            f"AutoRotate: {running} running configuration(s)"
+        )
     rows = [
         [_button("➕ Create New Configuration", "create")],
         [_button("🗂 Manage Configurations", "manage:0")],
         [_button("🟢 Active Configurations", "active:0")],
         [_button("❔ Help", "help")],
+        [_button("⬅️ Back to accounts", "accounts")],
     ]
     await _edit_query(query, text, _keyboard(rows))
+
+
+async def _account_picker_content() -> tuple[str, InlineKeyboardMarkup]:
+    records = await account_manager.list_accounts()
+    if not records:
+        return "AutoRotate Manager\n\nNo Telegram accounts are configured.", _keyboard([
+            [InlineKeyboardButton("⬅️ Main Menu", callback_data="acct:home")],
+        ])
+    rows = []
+    lines = ["🔄 AutoRotate Manager", "", "Select an account:"]
+    for record in records:
+        account_id = int(record["account_id"])
+        client = account_manager.clients.get(account_id)
+        connected = bool(client and client.is_connected)
+        status = "Connected" if connected else "Disconnected"
+        running = await get_db(account_id).autorotate_configs.count_documents(
+            {"status": "running"}
+        )
+        rotation_status = "Running" if running else "Stopped"
+        name = record.get("name") or str(account_id)
+        lines.append(
+            f"• {name} ({account_id}) — {status}; AutoRotate {rotation_status}"
+        )
+        rows.append([InlineKeyboardButton(
+            f"{'✅' if connected else '⚠️'} {name} — {rotation_status}",
+            callback_data=f"ar:select:{account_id}",
+        )])
+    rows.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="acct:home")])
+    return "\n".join(lines), _keyboard(rows)
 
 
 async def _show_help(query) -> None:
@@ -162,7 +220,7 @@ async def _load_pickable_groups() -> tuple[list[dict], set[int]]:
 
 
 async def _load_pickable_messages() -> list[dict]:
-    return await get_db().messages.find().sort("_id", 1).to_list(100)
+    return await get_db(_ui_account_id()).messages.find().sort("_id", 1).to_list(100)
 
 
 async def _show_group_picker(query, user_id: int, page: int = 0, notice: str | None = None) -> None:
@@ -296,7 +354,9 @@ async def _show_interval_picker(query, user_id: int, notice: str | None = None) 
 
 async def _show_configuration_list(query, page: int = 0, active_only: bool = False) -> None:
     query_filter = {"status": "running"} if active_only else {}
-    configs = await get_db().autorotate_configs.find(query_filter).sort("created_at", -1).to_list(None)
+    configs = await get_db(_ui_account_id()).autorotate_configs.find(
+        query_filter
+    ).sort("created_at", -1).to_list(None)
     start, end, page_count = _page_bounds(len(configs), page)
     title = "Active Configurations" if active_only else "Manage Configurations"
     if not configs:
@@ -331,7 +391,7 @@ async def _show_configuration_list(query, page: int = 0, active_only: bool = Fal
 
 
 async def _configuration_text(config: dict) -> str:
-    db = get_db()
+    db = get_db(_ui_account_id())
     group_ids = config.get("group_ids", [])
     groups = await db.groups.find({"chat_id": {"$in": group_ids}}).to_list(len(group_ids))
     by_id = {group["chat_id"]: group for group in groups}
@@ -353,6 +413,18 @@ async def _configuration_text(config: dict) -> str:
     if len(message_ids) > 10:
         message_lines.append(f"• …and {len(message_ids) - 10} more")
 
+    next_run = config.get("next_run_at")
+    resume_after = config.get("resume_after")
+    scheduler_state = (
+        f"\nNext cycle: {next_run.strftime('%Y-%m-%d %H:%M:%S UTC')}"
+        if hasattr(next_run, "strftime") and config.get("status") == "running"
+        else ""
+    )
+    if hasattr(resume_after, "strftime") and config.get("status") == "paused":
+        scheduler_state += (
+            f"\nResume available: {resume_after.strftime('%Y-%m-%d %H:%M:%S UTC')}"
+        )
+
     return (
         f"{config.get('name', 'AutoRotate')}\n"
         f"ID: {config['_id']}\n"
@@ -363,12 +435,14 @@ async def _configuration_text(config: dict) -> str:
         + ("\n".join(group_lines) if group_lines else "• None selected")
         + f"\n\nSaved messages ({len(message_ids)}):\n"
         + ("\n".join(message_lines) if message_lines else "• None selected")
+        + scheduler_state
         + (f"\n\nLast error: {config['last_error']}" if config.get("last_error") else "")
     )
 
 
 async def _show_configuration(query, config_id: str, notice: str | None = None) -> None:
-    config = await autorotate.get_config(config_id)
+    account_id = _ui_account_id()
+    config = await autorotate.get_config(config_id, account_id)
     if not config:
         await _show_home(query, "Configuration not found.")
         return
@@ -407,13 +481,14 @@ async def _show_configuration(query, config_id: str, notice: str | None = None) 
         ])
     if status in {"running", "paused"}:
         rows.append([InlineKeyboardButton("🗑 Delete", callback_data=_callback("delq", config_id))])
+    rows.append([_button("📋 View Logs", f"logs:{config_id}")])
     rows.append([_button("⬅️ Configurations", "manage:0"), _button("🏠 Main Menu", "home")])
     await _edit_query(query, text, _keyboard(rows))
 
 
 async def _begin_group_edit(query, user_id: int, config: dict, mode: str) -> None:
     _ui_drafts[user_id] = {
-        "account_id": current_account_id() or account_manager.selected_account_id,
+        "account_id": _ui_account_id(),
         "mode": mode,
         "config_id": str(config["_id"]),
         "group_ids": list(config.get("group_ids", [])),
@@ -426,7 +501,7 @@ async def _begin_group_edit(query, user_id: int, config: dict, mode: str) -> Non
 
 async def _begin_message_edit(query, user_id: int, config: dict) -> None:
     _ui_drafts[user_id] = {
-        "account_id": current_account_id() or account_manager.selected_account_id,
+        "account_id": _ui_account_id(),
         "mode": "edit_messages",
         "config_id": str(config["_id"]),
         "group_ids": list(config.get("group_ids", [])),
@@ -439,7 +514,7 @@ async def _begin_message_edit(query, user_id: int, config: dict) -> None:
 
 async def _begin_interval_edit(query, user_id: int, config: dict) -> None:
     _ui_drafts[user_id] = {
-        "account_id": current_account_id() or account_manager.selected_account_id,
+        "account_id": _ui_account_id(),
         "mode": "edit_interval",
         "config_id": str(config["_id"]),
         "group_ids": list(config.get("group_ids", [])),
@@ -467,10 +542,11 @@ class _MessageEditor:
 
 
 async def _save_new_config(draft: dict) -> dict:
+    account_id = int(draft.get("account_id") or _ui_account_id())
     config = draft.get("config")
     is_new = config is None
     if is_new:
-        config = await autorotate.create_config(draft["name"])
+        config = await autorotate.create_config(draft["name"], account_id)
     updated = await autorotate.edit_config(
         str(config["_id"]),
         {
@@ -480,10 +556,11 @@ async def _save_new_config(draft: dict) -> dict:
             "status": "stopped",
         },
         reset_rotation=True,
+        account_id=account_id,
     )
     if not updated:
         if is_new:
-            await autorotate.delete_config(str(config["_id"]))
+            await autorotate.delete_config(str(config["_id"]), account_id)
         raise RuntimeError("Could not save the selected AutoRotate configuration.")
     draft["config"] = config
     draft["config_id"] = str(config["_id"])
@@ -493,8 +570,8 @@ async def _save_new_config(draft: dict) -> dict:
         "message_ids": draft["message_ids"],
         "interval_seconds": draft["interval_seconds"],
         "test_mode": False,
-    }):
-        await autorotate.delete_config(str(config["_id"]))
+    }, account_id):
+        await autorotate.delete_config(str(config["_id"]), account_id)
         draft.pop("config", None)
         draft.pop("config_id", None)
         raise ValueError("An identical configuration already exists.")
@@ -548,19 +625,25 @@ async def _handle_custom_interval(update: Update, context: ContextTypes.DEFAULT_
     message = update.effective_message
     if not pending or not message or message.chat_id != pending["chat_id"]:
         return
-    account_id = pending.get("account_id")
-    if account_id is not None and account_id != account_manager.selected_account_id:
+    account_id = pending.get("account_id") or account_manager.selected_account_id
+    if account_id is None:
+        await message.reply_text("Select a Telegram account before managing AutoRotate.")
+        return
+    records = await account_manager.list_accounts()
+    if not any(int(item["account_id"]) == int(account_id) for item in records):
         _custom_interval_inputs.pop(user_id, None)
         _ui_drafts.pop(user_id, None)
         await message.reply_text(
-            "The selected account changed. Reopen AutoRotate for the current account."
+            "This account is no longer available. Reopen AutoRotate and select an account."
         )
         return
-    if account_id is not None:
-        with account_context(account_id):
-            await _apply_custom_interval(update, context, user_id, pending)
+    try:
+        account_manager.get_client(int(account_id))
+    except RuntimeError:
+        await message.reply_text("This account is disconnected.")
         return
-    await _apply_custom_interval(update, context, user_id, pending)
+    with account_context(int(account_id)):
+        await _apply_custom_interval(update, context, user_id, pending)
 
 
 async def _apply_custom_interval(
@@ -595,6 +678,7 @@ async def _apply_custom_interval(
     if not draft:
         await editor.edit_message_text("This selection expired. Send /autorotate to start again.")
         return
+    account_id = int(draft.get("account_id") or _ui_account_id())
     draft["interval_seconds"] = seconds
     try:
         if draft.get("mode") == "new":
@@ -603,6 +687,7 @@ async def _apply_custom_interval(
             updated = await autorotate.edit_config(
                 draft["config_id"],
                 {"interval_seconds": seconds},
+                account_id=account_id,
             )
             _ui_drafts.pop(user_id, None)
             if not updated:
@@ -622,9 +707,11 @@ async def _save_group_edit(query, user_id: int) -> None:
     if not draft:
         await _show_home(query, "This selection expired. Start again.")
         return
+    account_id = _ui_account_id()
     updated = await autorotate.edit_config(
         draft["config_id"],
         {"group_ids": draft["group_ids"]},
+        account_id=account_id,
     )
     config_id = draft["config_id"]
     _ui_drafts.pop(user_id, None)
@@ -639,10 +726,12 @@ async def _save_message_edit(query, user_id: int) -> None:
     if not draft:
         await _show_home(query, "This selection expired. Start again.")
         return
+    account_id = _ui_account_id()
     updated = await autorotate.edit_config(
         draft["config_id"],
         {"message_ids": draft["message_ids"]},
         reset_rotation=True,
+        account_id=account_id,
     )
     config_id = draft["config_id"]
     _ui_drafts.pop(user_id, None)
@@ -654,30 +743,47 @@ async def _save_message_edit(query, user_id: int) -> None:
 
 async def _run_config_action(query, context: ContextTypes.DEFAULT_TYPE, action: str, config_id: str) -> None:
     notice = None
+    account_id = _ui_account_id()
     if action == "start":
-        success, result = await autorotate.start_config(config_id, context.bot)
+        success, result = await autorotate.start_config(
+            config_id, context.bot, account_id=account_id
+        )
         notice = ("✅ " if success else "⚠️ ") + result
     elif action == "test":
-        success, result = await autorotate.start_config(config_id, context.bot, test_mode=True)
+        success, result = await autorotate.start_config(
+            config_id, context.bot, test_mode=True, account_id=account_id
+        )
         notice = ("✅ " if success else "⚠️ ") + result
     elif action == "pause":
-        notice = "⏸ Configuration paused." if await autorotate.pause_config(config_id) else "Configuration is not running."
+        notice = "⏸ Configuration paused." if await autorotate.pause_config(config_id, account_id) else "Configuration is not running."
     elif action == "resume":
-        success, result = await autorotate.resume_config(config_id, context.bot)
+        success, result = await autorotate.resume_config(
+            config_id, context.bot, account_id
+        )
         notice = ("✅ " if success else "⚠️ ") + result
     elif action == "stop":
-        notice = "⏹ Configuration stopped." if await autorotate.stop_config(config_id) else "Configuration not found."
+        notice = "⏹ Configuration stopped." if await autorotate.stop_config(config_id, account_id) else "Configuration not found."
     await _show_configuration(query, config_id, notice)
 
 
-async def _dispatch_callback(query, context: ContextTypes.DEFAULT_TYPE) -> None:
-    data = (query.data or "").split(":")
+async def _dispatch_callback(
+    query,
+    context: ContextTypes.DEFAULT_TYPE,
+    data: list[str] | None = None,
+) -> None:
+    data = data or (query.data or "").split(":")
     if len(data) < 2 or data[0] != "ar":
         return
     action = data[1]
     user_id = _owner_id(query)
+    account_id = _ui_account_id()
 
-    if action == "home":
+    if action == "accounts":
+        _ui_drafts.pop(user_id, None)
+        _custom_interval_inputs.pop(user_id, None)
+        text, keyboard = await _account_picker_content()
+        await _edit_query(query, text, keyboard)
+    elif action == "home":
         _ui_drafts.pop(user_id, None)
         _custom_interval_inputs.pop(user_id, None)
         await _show_home(query)
@@ -685,7 +791,7 @@ async def _dispatch_callback(query, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _show_help(query)
     elif action == "create":
         _ui_drafts[user_id] = {
-            "account_id": current_account_id() or account_manager.selected_account_id,
+            "account_id": account_id,
             "mode": "new",
             "name": f"Rotation {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}",
             "group_ids": [],
@@ -700,6 +806,36 @@ async def _dispatch_callback(query, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     elif action == "cfg":
         await _show_configuration(query, data[2])
+    elif action == "logs":
+        config_id = data[2]
+        config = await autorotate.get_config(config_id, account_id)
+        if not config:
+            await _show_home(query, "Configuration not found.")
+            return
+        events = await get_db(account_id).promotion_logs.find(
+            {"type": "autorotate", "config_id": config_id}
+        ).sort("_id", -1).limit(20).to_list(20)
+        lines = [f"AutoRotate Logs — {config.get('name', 'Rotation')}"]
+        if not events:
+            lines.append("No logs for this configuration.")
+        for event in reversed(events):
+            timestamp = event.get("timestamp")
+            when = (
+                timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+                if hasattr(timestamp, "strftime") else "?"
+            )
+            detail = event.get("error") or event.get("reason") or ""
+            if event.get("chat_id") is not None:
+                detail = f"group {event['chat_id']}" + (f": {detail}" if detail else "")
+            lines.append(
+                f"[{when}] {event.get('action', 'event')}"
+                + (f" — {detail}" if detail else "")
+            )
+        await _edit_query(
+            query,
+            "\n".join(lines),
+            _keyboard([[_button("⬅️ Back to configuration", f"cfg:{config_id}")]]),
+        )
     elif action == "gp":
         await _show_group_picker(query, user_id, int(data[2]))
     elif action in {"gt", "ga", "gc"}:
@@ -815,6 +951,7 @@ async def _dispatch_callback(query, context: ContextTypes.DEFAULT_TYPE) -> None:
             updated = await autorotate.edit_config(
                 draft["config_id"],
                 {"interval_seconds": seconds},
+                account_id=account_id,
             )
             config_id = draft["config_id"]
             _ui_drafts.pop(user_id, None)
@@ -839,6 +976,7 @@ async def _dispatch_callback(query, context: ContextTypes.DEFAULT_TYPE) -> None:
         updated = await autorotate.edit_config(
             config_id,
             {"status": "stopped"},
+            account_id=account_id,
         )
         _ui_drafts.pop(user_id, None)
         _custom_interval_inputs.pop(user_id, None)
@@ -849,26 +987,26 @@ async def _dispatch_callback(query, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
     elif action == "cancel":
         config_id = data[2]
-        await autorotate.delete_config(config_id)
+        await autorotate.delete_config(config_id, account_id)
         _ui_drafts.pop(user_id, None)
         _custom_interval_inputs.pop(user_id, None)
         await _show_home(query, "Configuration cancelled.")
     elif action in {"start", "test", "pause", "resume", "stop"}:
         await _run_config_action(query, context, action, data[2])
     elif action == "eg":
-        config = await autorotate.get_config(data[2])
+        config = await autorotate.get_config(data[2], account_id)
         if not config:
             await _show_home(query, "Configuration not found.")
         else:
             await _begin_group_edit(query, user_id, config, "edit_groups")
     elif action == "em":
-        config = await autorotate.get_config(data[2])
+        config = await autorotate.get_config(data[2], account_id)
         if not config:
             await _show_home(query, "Configuration not found.")
         else:
             await _begin_message_edit(query, user_id, config)
     elif action == "ei":
-        config = await autorotate.get_config(data[2])
+        config = await autorotate.get_config(data[2], account_id)
         if not config:
             await _show_home(query, "Configuration not found.")
         else:
@@ -884,46 +1022,109 @@ async def _dispatch_callback(query, context: ContextTypes.DEFAULT_TYPE) -> None:
             ]),
         )
     elif action == "dely":
-        await autorotate.delete_config(data[2])
+        await autorotate.delete_config(data[2], account_id)
         await _show_configuration_list(query)
     else:
         await _safe_answer(query, "This menu action is no longer available.", show_alert=True)
 
 
 async def callback_autorotate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_user and update.effective_user.id == OWNER_ID:
-        account_id = account_manager.selected_account_id
-        if account_id is not None:
-            with account_context(account_id):
-                await _callback_autorotate_scoped(update, context)
+    query = update.callback_query
+    if not query:
+        return
+    if _owner_id(update) != OWNER_ID:
+        await _safe_answer(
+            query, "Only the bot owner can use AutoRotate controls.", show_alert=True
+        )
+        return
+    parts = (query.data or "").split(":")
+    if len(parts) < 2 or parts[0] != "ar":
+        await _safe_answer(query, "Invalid AutoRotate action.", show_alert=True)
+        return
+
+    action = parts[1]
+    if action == "manager":
+        text, keyboard = await _account_picker_content()
+        await _safe_answer(query)
+        await _edit_query(query, text, keyboard)
+        return
+    if action == "select":
+        if len(parts) != 3:
+            await _safe_answer(query, "Invalid account selection.", show_alert=True)
             return
-    await _callback_autorotate_scoped(update, context)
+        try:
+            account_id = int(parts[2])
+        except ValueError:
+            await _safe_answer(query, "Invalid account identifier.", show_alert=True)
+            return
+        records = await account_manager.list_accounts()
+        if not any(int(item["account_id"]) == account_id for item in records):
+            await _safe_answer(query, "This account is no longer available.", show_alert=True)
+            text, keyboard = await _account_picker_content()
+            await _edit_query(query, text, keyboard)
+            return
+        _ui_drafts.pop(OWNER_ID, None)
+        _custom_interval_inputs.pop(OWNER_ID, None)
+        await _safe_answer(query)
+        with account_context(account_id):
+            await _show_home(query)
+        return
+
+    if len(parts) >= 3 and parts[1].isdigit():
+        account_id = int(parts[1])
+        action_data = ["ar", parts[2], *parts[3:]]
+    else:
+        account_id = (
+            current_account_id()
+            or account_manager.selected_account_id
+            or (_ui_drafts.get(OWNER_ID) or {}).get("account_id")
+        )
+        action_data = parts
+
+    if account_id is not None:
+        records = await account_manager.list_accounts()
+        if not any(int(item["account_id"]) == int(account_id) for item in records):
+            await _safe_answer(query, "This account is no longer available.", show_alert=True)
+            return
+        scoped_action = action_data[1]
+        draft = _ui_drafts.get(OWNER_ID)
+        if (
+            scoped_action not in {"accounts", "home"}
+            and draft
+            and draft.get("account_id") is not None
+            and int(draft["account_id"]) != int(account_id)
+        ):
+            _ui_drafts.pop(OWNER_ID, None)
+            _custom_interval_inputs.pop(OWNER_ID, None)
+            await _safe_answer(
+                query,
+                "This draft belongs to another account. Reopen it from that account's dashboard.",
+                show_alert=True,
+            )
+            return
+        if scoped_action in {"start", "resume", "test"}:
+            try:
+                account_manager.get_client(int(account_id))
+            except RuntimeError:
+                await _safe_answer(query, "This account is disconnected.", show_alert=True)
+                return
+        with account_context(int(account_id)):
+            await _callback_autorotate_scoped(update, context, action_data)
+        return
+
+    await _callback_autorotate_scoped(update, context, action_data)
 
 
 async def _callback_autorotate_scoped(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    action_data: list[str] | None = None,
 ) -> None:
     query = update.callback_query
     if not query:
         return
     if _owner_id(update) != OWNER_ID:
         await _safe_answer(query, "Only the bot owner can use AutoRotate controls.", show_alert=True)
-        return
-    draft = _ui_drafts.get(OWNER_ID)
-    selected_account_id = current_account_id() or account_manager.selected_account_id
-    if (
-        draft
-        and draft.get("account_id") is not None
-        and draft["account_id"] != selected_account_id
-    ):
-        _ui_drafts.pop(OWNER_ID, None)
-        _custom_interval_inputs.pop(OWNER_ID, None)
-        await _safe_answer(
-            query,
-            "The selected account changed. Reopen AutoRotate for the current account.",
-            show_alert=True,
-        )
-        await _show_home(query, "Account selection changed. Reopen AutoRotate to continue.")
         return
     callback_id = query.id
     if callback_id in _callback_ids:
@@ -937,7 +1138,8 @@ async def _callback_autorotate_scoped(
     user_id = OWNER_ID
     lock = _callback_locks.setdefault(user_id, asyncio.Lock())
     async with lock:
-        action = (query.data or "").split(":", 2)[1]
+        data = action_data or (query.data or "").split(":")
+        action = data[1]
         loading_actions = {
             "create", "manage", "active", "cfg", "gp", "gt", "ga", "gc",
             "mt", "ma", "mc", "mp", "gn", "mn", "is", "ok", "start",
@@ -947,7 +1149,7 @@ async def _callback_autorotate_scoped(
         if not delivered:
             return
         try:
-            await _dispatch_callback(query, context)
+            await _dispatch_callback(query, context, data)
         except BadRequest as exc:
             _log.info("AutoRotate callback expired or unavailable: %s", exc)
         except Exception as exc:
@@ -960,20 +1162,13 @@ async def _callback_autorotate_scoped(
 
 
 async def cmd_autorotate_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_text(
-        "Auto Message Rotation",
-        reply_markup=_keyboard([
-            [_button("➕ Create New Configuration", "create")],
-            [_button("🗂 Manage Configurations", "manage:0")],
-            [_button("🟢 Active Configurations", "active:0")],
-            [_button("❔ Help", "help")],
-        ]),
-    )
+    text, keyboard = await _account_picker_content()
+    await update.effective_message.reply_text(text, reply_markup=keyboard)
 
 
 async def _load_config(update: Update, config_id: str) -> dict | None:
     try:
-        config = await autorotate.get_config(config_id)
+        config = await autorotate.get_config(config_id, _ui_account_id())
     except ValueError as exc:
         await _reply(update, str(exc))
         return None
@@ -989,7 +1184,7 @@ def _group_name(group: dict) -> str:
 
 
 async def _groups_and_blocked() -> tuple[list[dict], set[int]]:
-    db = get_db()
+    db = get_db(_ui_account_id())
     groups = await db.groups.find().sort("chat_id", 1).to_list(None)
     inactive_docs = await db.inactive_groups.find({}, {"chat_id": 1}).to_list(None)
     blacklist_docs = await db.blacklist.find({}, {"chat_id": 1}).to_list(None)
@@ -1089,6 +1284,7 @@ async def _parse_selection(
 
 
 async def _edit_groups(update: Update, config: dict, words: list[str]) -> None:
+    account_id = _ui_account_id()
     groups, blocked = await _groups_and_blocked()
     if not words:
         await _show_groups(update, config, groups, blocked)
@@ -1106,6 +1302,7 @@ async def _edit_groups(update: Update, config: dict, words: list[str]) -> None:
     updated = await autorotate.edit_config(
         str(config["_id"]),
         {"group_ids": selection},
+        account_id=account_id,
     )
     if not updated:
         await _reply(update, "Pause or stop this configuration before editing its groups.")
@@ -1114,7 +1311,8 @@ async def _edit_groups(update: Update, config: dict, words: list[str]) -> None:
 
 
 async def _edit_messages(update: Update, config: dict, words: list[str]) -> None:
-    messages = await get_db().messages.find().sort("_id", 1).to_list(100)
+    account_id = _ui_account_id()
+    messages = await get_db(account_id).messages.find().sort("_id", 1).to_list(100)
     if not words:
         await _show_messages(update, config, messages)
         return
@@ -1127,6 +1325,7 @@ async def _edit_messages(update: Update, config: dict, words: list[str]) -> None
         str(config["_id"]),
         {"message_ids": selection},
         reset_rotation=True,
+        account_id=account_id,
     )
     if not updated:
         await _reply(update, "Pause or stop this configuration before editing its messages.")
@@ -1145,7 +1344,7 @@ def _interval_text(config: dict) -> str:
 
 
 async def _show_config(update: Update, config: dict) -> None:
-    db = get_db()
+    db = get_db(_ui_account_id())
     group_ids = config.get("group_ids", [])
     groups = await db.groups.find({"chat_id": {"$in": group_ids}}).to_list(len(group_ids))
     by_id = {group["chat_id"]: group for group in groups}
@@ -1188,12 +1387,13 @@ async def _show_config(update: Update, config: dict) -> None:
 
 
 async def _list_configs(update: Update) -> None:
-    configs = await get_db().autorotate_configs.find().sort("created_at", 1).to_list(100)
+    db = get_db(_ui_account_id())
+    configs = await db.autorotate_configs.find().sort("created_at", 1).to_list(100)
     if not configs:
         await _reply(update, "No auto-rotation configurations. Use /autorotate create [name].")
         return
     all_group_ids = list({gid for config in configs for gid in config.get("group_ids", [])})
-    group_docs = await get_db().groups.find(
+    group_docs = await db.groups.find(
         {"chat_id": {"$in": all_group_ids}}
     ).to_list(len(all_group_ids)) if all_group_ids else []
     group_by_id = {group["chat_id"]: group for group in group_docs}
@@ -1216,13 +1416,14 @@ async def _list_configs(update: Update) -> None:
 
 
 async def _show_logs(update: Update, config_id: str) -> None:
+    account_id = _ui_account_id()
     try:
         parsed_id = autorotate.parse_config_id(config_id)
     except ValueError as exc:
         await _reply(update, str(exc))
         return
     events = await (
-        get_db().promotion_logs.find(
+        get_db(account_id).promotion_logs.find(
             {"type": "autorotate", "config_id": str(parsed_id)}
         ).sort("_id", -1).limit(20).to_list(20)
     )
@@ -1249,10 +1450,30 @@ async def cmd_autorotate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not args:
         await cmd_autorotate_menu(update, context)
         return
+    account_id = account_manager.selected_account_id
+    if account_id is None:
+        await _reply(update, "Select a connected account from /start before using command shortcuts.")
+        return
+    try:
+        account_manager.get_client(account_id)
+    except RuntimeError as exc:
+        await _reply(update, str(exc))
+        return
+    with account_context(account_id):
+        await _cmd_autorotate_selected(update, context, args)
 
+
+async def _cmd_autorotate_selected(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    args: list[str],
+):
     command = args[0].lower()
+    account_id = _ui_account_id()
     if command == "create":
-        config = await autorotate.create_config(" ".join(args[1:]).strip())
+        config = await autorotate.create_config(
+            " ".join(args[1:]).strip(), account_id
+        )
         await _reply(
             update,
             f"✅ Created {config['name']}.\nID: {config['_id']}\n"
@@ -1306,7 +1527,9 @@ async def cmd_autorotate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if interval_error:
             await _reply(update, interval_error)
             return
-        updated = await autorotate.edit_config(config_id, {"interval_seconds": seconds})
+        updated = await autorotate.edit_config(
+            config_id, {"interval_seconds": seconds}, account_id=account_id
+        )
         if not updated:
             await _reply(update, "Pause or stop this configuration before changing its interval.")
             return
@@ -1320,19 +1543,22 @@ async def cmd_autorotate(update: Update, context: ContextTypes.DEFAULT_TYPE):
             config_id,
             context.bot,
             test_mode=(command == "test"),
+            account_id=account_id,
         )
         await _reply(update, ("✅ " if success else "❌ ") + result)
     elif command == "pause":
-        paused = await autorotate.pause_config(config_id)
+        paused = await autorotate.pause_config(config_id, account_id)
         await _reply(update, "⏸ Configuration paused." if paused else "Configuration is not running.")
     elif command == "resume":
-        success, result = await autorotate.resume_config(config_id, context.bot)
+        success, result = await autorotate.resume_config(
+            config_id, context.bot, account_id
+        )
         await _reply(update, ("✅ " if success else "❌ ") + result)
     elif command == "stop":
-        stopped = await autorotate.stop_config(config_id)
+        stopped = await autorotate.stop_config(config_id, account_id)
         await _reply(update, "🛑 Configuration stopped." if stopped else "Configuration not found.")
     elif command == "delete":
-        deleted = await autorotate.delete_config(config_id)
+        deleted = await autorotate.delete_config(config_id, account_id)
         await _reply(update, "🗑 Configuration deleted." if deleted else "Configuration not found.")
     else:
         await _reply(update, "Unknown action. Use /autorotate to see available commands.")

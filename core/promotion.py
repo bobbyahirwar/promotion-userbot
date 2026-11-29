@@ -43,7 +43,6 @@ from config import (
     EXTRA_LONG_FLOODWAIT_BUFFER_SECONDS,
 )
 from database import get_db
-from core.userbot import userbot
 from core.account_context import account_context, current_account_id
 
 _tasks: dict[int, asyncio.Task] = {}
@@ -80,36 +79,37 @@ async def _download(bot, file_id: str) -> io.BytesIO:
 
 
 async def _send_one(
+    client,
     bot,
     chat_id: int,
     msg: dict,
     used_variations: set | None = None,
 ):
-    """Send a single stored message to chat_id via the userbot."""
+    """Send a single stored message to chat_id through the account client."""
     caption = msg.get("caption") or None
     if msg["type"] == "text":
         if PROMOTION_DECORATIVE_VARIATION:
-            await userbot.send_message(
+            await client.send_message(
                 chat_id,
                 _decorate_text(msg["text"], used_variations),
                 parse_mode=None,
             )
         else:
-            await userbot.send_message(chat_id, msg["text"])
+            await client.send_message(chat_id, msg["text"])
     elif msg["type"] == "photo":
         buf = await _download(bot, msg["file_id"])
         if PROMOTION_DECORATIVE_VARIATION and caption:
             caption = _decorate_text(caption, used_variations)
-            await userbot.send_photo(chat_id, buf, caption=caption, parse_mode=None)
+            await client.send_photo(chat_id, buf, caption=caption, parse_mode=None)
         else:
-            await userbot.send_photo(chat_id, buf, caption=caption)
+            await client.send_photo(chat_id, buf, caption=caption)
     elif msg["type"] == "video":
         buf = await _download(bot, msg["file_id"])
         if PROMOTION_DECORATIVE_VARIATION and caption:
             caption = _decorate_text(caption, used_variations)
-            await userbot.send_video(chat_id, buf, caption=caption, parse_mode=None)
+            await client.send_video(chat_id, buf, caption=caption, parse_mode=None)
         else:
-            await userbot.send_video(chat_id, buf, caption=caption)
+            await client.send_video(chat_id, buf, caption=caption)
 
 
 async def _inc_stat(db, key: str, amount: int = 1):
@@ -365,7 +365,9 @@ async def _clear_safety_pause(db):
 FLOODWAIT_SAFETY_BUFFER_SECONDS = 5
 
 
-async def _check_group_eligibility(db, group: dict, account_id: int) -> tuple[str, str]:
+async def _check_group_eligibility(
+    db, group: dict, account_id: int, client
+) -> tuple[str, str]:
     """Recheck account-scoped authorization, membership, and posting rights."""
     chat_id = group["chat_id"]
     stored = await db.groups.find_one({"chat_id": chat_id})
@@ -386,8 +388,8 @@ async def _check_group_eligibility(db, group: dict, account_id: int) -> tuple[st
         await db.state.delete_one({"key": slowmode_key})
 
     try:
-        chat = await userbot.get_chat(chat_id)
-        member = await userbot.get_chat_member(chat_id, account_id)
+        chat = await client.get_chat(chat_id)
+        member = await client.get_chat_member(chat_id, account_id)
     except _MEMBERSHIP_ERRORS as exc:
         from handlers.sync_groups import mark_membership_inactive
 
@@ -668,25 +670,36 @@ async def _clear_promotion_rest(db):
 
 # ── Promotion loop ────────────────────────────────────────────────────────────
 
-async def _loop(bot, account_id: int):
+async def _loop(bot, account_id: int, client):
     try:
         with account_context(account_id):
-            await _run_account_loop(bot, account_id)
+            await _run_account_loop(bot, account_id, client)
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except Exception as exc:
         log.exception("Promotion loop failed for account %s.", account_id)
         _running[account_id] = False
-        with account_context(account_id):
-            db = get_db()
-            await db.state.update_one(
-                {"key": "promotion_running"},
-                {"$set": {"value": False}},
-                upsert=True,
-            )
+        db = get_db(account_id)
+        await db.state.update_one(
+            {"key": "promotion_running"},
+            {"$set": {"value": False}},
+            upsert=True,
+        )
+        await _log_event(db, {
+            "type": "worker_error",
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+        try:
+            await db.promotion_reports.insert_one({
+                "timestamp": datetime.now(timezone.utc),
+                "status": "failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+        except Exception:
+            log.exception("Could not save promotion failure report for account %s.", account_id)
 
 
-async def _membership_sync_loop(account_id: int) -> None:
+async def _membership_sync_loop(account_id: int, client) -> None:
     from handlers.sync_groups import sync_joined_groups
 
     while _running.get(account_id, False):
@@ -695,22 +708,46 @@ async def _membership_sync_loop(account_id: int) -> None:
             break
         try:
             with account_context(account_id):
-                await sync_joined_groups()
+                await sync_joined_groups(client=client, account_id=account_id)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("Group membership reconciliation failed for account %s.", account_id)
 
 
-async def _run_account_loop(bot, account_id: int):
+async def _stop_for_missing_configuration(db, account_id: int, reason: str) -> None:
+    now = datetime.now(timezone.utc)
+    _running[account_id] = False
+    await db.state.update_one(
+        {"key": "promotion_running"},
+        {"$set": {"value": False}},
+        upsert=True,
+    )
+    await _log_event(db, {"type": "configuration_error", "error": reason})
+    try:
+        await db.promotion_reports.insert_one({
+            "timestamp": now,
+            "status": "not_configured",
+            "error": reason,
+            "total_groups": 0,
+            "successful": 0,
+            "failed": 0,
+            "skipped": 0,
+            "deactivated": 0,
+        })
+    except Exception:
+        log.exception("Could not save configuration report for account %s.", account_id)
+
+
+async def _run_account_loop(bot, account_id: int, client):
 
     print("✅ Promotion Started")
-    db = get_db()
+    db = get_db(account_id)
     await _start_continuous_runtime(db)
 
     while _running.get(account_id, False):
         cycle_start = asyncio.get_event_loop().time()
-        db = get_db()
+        db = get_db(account_id)
 
         rest_expired = False
         rest_until = await _get_promotion_rest_until(db)
@@ -778,15 +815,17 @@ async def _run_account_loop(bot, account_id: int):
 
         messages = await db.messages.find().to_list(100)
         if not messages:
-            print(f"⚠️  No messages saved — waiting {PROMOTION_INTERVAL_SECONDS}s.")
-            await asyncio.sleep(PROMOTION_INTERVAL_SECONDS)
-            continue
+            await _stop_for_missing_configuration(
+                db, account_id, "No configured messages for this account."
+            )
+            break
 
         groups = await db.groups.find().to_list(100)
         if not groups:
-            print(f"⚠️  No groups stored — waiting {PROMOTION_INTERVAL_SECONDS}s.")
-            await asyncio.sleep(PROMOTION_INTERVAL_SECONDS)
-            continue
+            await _stop_for_missing_configuration(
+                db, account_id, "No groups are stored for this account."
+            )
+            break
 
         # ── Check debug mode once per cycle ──────────────────────────────────
         debug = await _is_debug_mode(db)
@@ -814,9 +853,10 @@ async def _run_account_loop(bot, account_id: int):
 
         total_groups = len(active_groups)
         if total_groups == 0:
-            print(f"⚠️  No active groups available — waiting {PROMOTION_INTERVAL_SECONDS}s.")
-            await asyncio.sleep(PROMOTION_INTERVAL_SECONDS)
-            continue
+            await _stop_for_missing_configuration(
+                db, account_id, "No active, eligible groups are available for this account."
+            )
+            break
 
         # ── Group Progress Cursor ─────────────────────────────────────────────
         # Load saved group cursor (if resuming after FloodWait or error pause)
@@ -900,7 +940,7 @@ async def _run_account_loop(bot, account_id: int):
 
             # Resolve display name — never let this block or crash the loop
             try:
-                chat = await userbot.get_chat(chat_id)
+                chat = await client.get_chat(chat_id)
                 name = chat.title or str(chat_id)
             except Exception:
                 name = str(chat_id)
@@ -913,7 +953,7 @@ async def _run_account_loop(bot, account_id: int):
 
             try:
                 eligibility, eligibility_detail = await _check_group_eligibility(
-                    db, group, account_id
+                    db, group, account_id, client
                 )
                 if eligibility == "inactive":
                     group_result = "inactive"
@@ -924,7 +964,7 @@ async def _run_account_loop(bot, account_id: int):
                     error_detail = eligibility_detail
                     skipped += 1
                 else:
-                    await _send_one(bot, chat_id, current_msg, used_variations)
+                    await _send_one(client, bot, chat_id, current_msg, used_variations)
                     await _inc_stat(db, "total_sent")
 
             except FloodWait as e:
@@ -1383,11 +1423,44 @@ async def start_promotion(bot, account_id: int | None = None):
         task = _tasks.get(account_id)
         if task is not None and not task.done():
             return False
+        from core.accounts import account_manager
+
+        client = account_manager.get_client(account_id)
         with account_context(account_id):
             from handlers.sync_groups import sync_joined_groups
 
-            await sync_joined_groups()
-            db = get_db()
+            await sync_joined_groups(client=client, account_id=account_id)
+            db = get_db(account_id)
+            messages = await db.messages.find().to_list(100)
+            if not messages:
+                await _stop_for_missing_configuration(
+                    db, account_id, "No configured messages for this account."
+                )
+                raise RuntimeError("No configured messages for this account.")
+            groups = await db.groups.find().to_list(100)
+            blacklisted = {
+                item["chat_id"]
+                for item in await db.blacklist.find({}, {"chat_id": 1}).to_list(None)
+            }
+            inactive = {
+                item["chat_id"]
+                for item in await db.inactive_groups.find({}, {"chat_id": 1}).to_list(None)
+            }
+            has_active_group = any(
+                group.get("active") is not False
+                and group["chat_id"] not in blacklisted
+                and group["chat_id"] not in inactive
+                for group in groups
+            )
+            if not has_active_group:
+                await _stop_for_missing_configuration(
+                    db,
+                    account_id,
+                    "No active, eligible groups are available for this account.",
+                )
+                raise RuntimeError(
+                    "No active, eligible groups are available for this account."
+                )
             await db.state.update_one(
                 {"key": "promotion_running"},
                 {"$set": {"value": True}},
@@ -1397,11 +1470,11 @@ async def start_promotion(bot, account_id: int | None = None):
             sync_task = _sync_tasks.get(account_id)
             if sync_task is None or sync_task.done():
                 _sync_tasks[account_id] = asyncio.create_task(
-                    _membership_sync_loop(account_id),
+                    _membership_sync_loop(account_id, client),
                     name=f"group-sync-{account_id}",
                 )
             _tasks[account_id] = asyncio.create_task(
-                _loop(bot, account_id),
+                _loop(bot, account_id, client),
                 name=f"promotion-{account_id}",
             )
         return True
@@ -1424,7 +1497,7 @@ async def stop_promotion(
         _tasks.pop(account_id, None)
         _sync_tasks.pop(account_id, None)
         with account_context(account_id):
-            db = get_db()
+            db = get_db(account_id)
             await db.state.update_one(
                 {"key": "promotion_running"},
                 {"$set": {"value": False}},
@@ -1458,7 +1531,7 @@ async def restore_state(bot, account_id: int | None = None):
 
 
 async def _restore_account_state(bot, account_id: int):
-    db = get_db()
+    db = get_db(account_id)
     doc = await db.state.find_one({"key": "promotion_running"})
     if doc and doc.get("value"):
         if await _has_active_cooldown(db) or await _is_safety_pause_active(db):

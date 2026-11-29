@@ -28,6 +28,8 @@ def _button(text: str, action: str) -> InlineKeyboardButton:
 
 def _main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚀 Promotion", callback_data="promo:manager")],
+        [InlineKeyboardButton("🔄 AutoRotate", callback_data="ar:manager")],
         [_button("➕ Add Account", "add")],
         [_button("👥 Manage Accounts", "manage")],
         [_button("❓ Help", "help")],

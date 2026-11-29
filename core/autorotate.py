@@ -19,9 +19,8 @@ from pyrogram.errors import (
 
 from config import OWNER_ID
 from core.promotion import _log_event
-from core.userbot import userbot
 from database import get_db
-from core.account_context import account_context, current_account_id
+from core.account_context import current_account_id
 
 log = logging.getLogger(__name__)
 
@@ -94,8 +93,14 @@ def _to_datetime(value) -> datetime | None:
     return None
 
 
-def _config_key(config_id) -> str:
-    return str(config_id)
+def _resolve_account_id(account_id: int | None = None) -> int:
+    if account_id is not None:
+        return int(account_id)
+    return _current_account_id()
+
+
+def _config_key(config_id, account_id: int | None = None) -> str:
+    return f"{_resolve_account_id(account_id)}:{config_id}"
 
 
 def _current_account_id() -> int:
@@ -105,16 +110,16 @@ def _current_account_id() -> int:
 
         account_id = account_manager.selected_account_id
     if account_id is None:
-        raise RuntimeError("No Telegram account is selected.")
+        raise RuntimeError("Select a Telegram account before managing AutoRotate.")
     return int(account_id)
 
 
-def _group_send_lock() -> asyncio.Lock:
-    return _group_send_locks.setdefault(_current_account_id(), asyncio.Lock())
+def _group_send_lock(account_id: int) -> asyncio.Lock:
+    return _group_send_locks.setdefault(int(account_id), asyncio.Lock())
 
 
-def _collection():
-    return get_db().autorotate_configs
+def _collection(account_id: int | None = None):
+    return get_db(_resolve_account_id(account_id)).autorotate_configs
 
 
 def interval_validation_error(seconds: int) -> str | None:
@@ -125,7 +130,7 @@ def interval_validation_error(seconds: int) -> str | None:
     return f"Intervals cannot exceed {MAX_INTERVAL_SECONDS} seconds."
 
 
-async def create_config(name: str) -> dict:
+async def create_config(name: str, account_id: int | None = None) -> dict:
     now = _now()
     doc = {
         "name": name or f"Rotation {now.strftime('%Y-%m-%d %H:%M')}",
@@ -139,23 +144,31 @@ async def create_config(name: str) -> dict:
         "created_at": now,
         "updated_at": now,
     }
-    result = await _collection().insert_one(doc)
+    result = await _collection(account_id).insert_one(doc)
     doc["_id"] = result.inserted_id
     return doc
 
 
-async def get_config(config_id: str) -> dict | None:
-    return await _collection().find_one({"_id": parse_config_id(config_id)})
+async def get_config(
+    config_id: str, account_id: int | None = None
+) -> dict | None:
+    return await _collection(account_id).find_one({"_id": parse_config_id(config_id)})
 
 
-async def edit_config(config_id: str, updates: dict, reset_rotation: bool = False) -> bool:
+async def edit_config(
+    config_id: str,
+    updates: dict,
+    reset_rotation: bool = False,
+    account_id: int | None = None,
+) -> bool:
     object_id = parse_config_id(config_id)
+    collection = _collection(account_id)
     now = _now()
     fields = {**updates, "updated_at": now}
     if "interval_seconds" in updates:
         fields["next_run_at"] = now
     update = {"$set": fields}
-    config = await _collection().find_one(
+    config = await collection.find_one(
         {"_id": object_id, "status": {"$ne": "running"}},
         {
             "pending_message_id": 1,
@@ -194,15 +207,17 @@ async def edit_config(config_id: str, updates: dict, reset_rotation: bool = Fals
             for chat_id, retry_after in config.get("pending_group_retry_after", {}).items()
             if int(chat_id) in next_group_ids
         }
-    result = await _collection().update_one(
+    result = await collection.update_one(
         {"_id": object_id, "status": {"$ne": "running"}},
         update,
     )
     return result.matched_count > 0
 
 
-async def _write_log(config: dict, action: str, **fields) -> None:
-    db = get_db()
+async def _write_log(
+    config: dict, action: str, account_id: int | None = None, **fields
+) -> None:
+    db = get_db(_resolve_account_id(account_id))
     await _log_event(db, {
         "type": "autorotate",
         "config_id": str(config["_id"]),
@@ -212,11 +227,15 @@ async def _write_log(config: dict, action: str, **fields) -> None:
     })
 
 
-async def _load_selected_messages(config: dict) -> list[dict]:
+async def _load_selected_messages(
+    config: dict, account_id: int | None = None
+) -> list[dict]:
     message_ids = config.get("message_ids", [])
     if not message_ids:
         raise ValueError("No saved messages are selected.")
-    docs = await get_db().messages.find({"_id": {"$in": message_ids}}).to_list(len(message_ids))
+    docs = await get_db(_resolve_account_id(account_id)).messages.find(
+        {"_id": {"$in": message_ids}}
+    ).to_list(len(message_ids))
     by_id = {doc["_id"]: doc for doc in docs}
     missing = [str(message_id) for message_id in message_ids if message_id not in by_id]
     if missing:
@@ -248,8 +267,10 @@ async def _send_private_test(bot, message: dict) -> None:
         raise ValueError(f"Unsupported saved message type: {message_type!r}")
 
 
-async def _download_media(bot, file_id: str) -> io.BytesIO:
-    cache_key = (_current_account_id(), file_id)
+async def _download_media(
+    bot, file_id: str, account_id: int | None = None
+) -> io.BytesIO:
+    cache_key = (_resolve_account_id(account_id), file_id)
     data = _media_cache.get(cache_key)
     if data is None:
         telegram_file = await bot.get_file(file_id)
@@ -278,10 +299,14 @@ async def _wait_for_group_cooldown(db) -> None:
             await asyncio.sleep(delay)
 
 
-async def _persist_floodwait_cooldown(wait_seconds: int, now: datetime | None = None) -> datetime:
+async def _persist_floodwait_cooldown(
+    wait_seconds: int,
+    now: datetime | None = None,
+    account_id: int | None = None,
+) -> datetime:
     now = now or _now()
     resume_after = now + timedelta(seconds=max(0, int(wait_seconds)))
-    await get_db().state.update_one(
+    await get_db(_resolve_account_id(account_id)).state.update_one(
         {"key": "autorotate_floodwait_until"},
         {"$set": {"value": resume_after, "updated_at": now}},
         upsert=True,
@@ -289,25 +314,28 @@ async def _persist_floodwait_cooldown(wait_seconds: int, now: datetime | None = 
     return resume_after
 
 
-async def _send_group(bot, chat_id: int, message: dict) -> None:
-    db = get_db()
-    async with _group_send_lock():
+async def _send_group(
+    client, bot, chat_id: int, message: dict, account_id: int | None = None
+) -> None:
+    account_id = _resolve_account_id(account_id)
+    db = get_db(account_id)
+    async with _group_send_lock(account_id):
         await _wait_for_group_cooldown(db)
         try:
             message_type = message.get("type")
             if message_type == "text":
                 html = message.get("html")
-                await userbot.send_message(
+                await client.send_message(
                     chat_id,
                     html or message["text"],
                     parse_mode="html" if html else None,
                 )
             elif message_type in {"photo", "video"}:
-                media = await _download_media(bot, message["file_id"])
+                media = await _download_media(bot, message["file_id"], account_id)
                 caption_html = message.get("caption_html")
                 caption = caption_html or message.get("caption") or None
                 parse_mode = "html" if caption_html else None
-                sender = userbot.send_photo if message_type == "photo" else userbot.send_video
+                sender = client.send_photo if message_type == "photo" else client.send_video
                 await sender(
                     chat_id,
                     media,
@@ -317,50 +345,66 @@ async def _send_group(bot, chat_id: int, message: dict) -> None:
             else:
                 raise ValueError(f"Unsupported saved message type: {message_type!r}")
         except FloodWait as exc:
-            await _persist_floodwait_cooldown(int(exc.value))
+            await _persist_floodwait_cooldown(
+                int(exc.value), account_id=account_id
+            )
             raise
 
 
 async def _persist_group_slowmode_retry(
-    config_id: ObjectId, chat_id: int, retry_after: datetime
+    config_id: ObjectId,
+    chat_id: int,
+    retry_after: datetime,
+    account_id: int | None = None,
 ) -> bool:
-    config = await _collection().find_one({"_id": config_id, "status": "running"})
+    collection = _collection(account_id)
+    config = await collection.find_one({"_id": config_id, "status": "running"})
     if not config:
         return False
     retries = dict(config.get("pending_group_retry_after", {}))
     retries[str(chat_id)] = retry_after
-    result = await _collection().update_one(
+    result = await collection.update_one(
         {"_id": config_id, "status": "running"},
         {"$set": {"pending_group_retry_after": retries, "updated_at": _now()}},
     )
     return bool(result.matched_count)
 
 
-async def _clear_group_slowmode_retry(config_id: ObjectId, chat_id: int) -> None:
-    config = await _collection().find_one({"_id": config_id})
+async def _clear_group_slowmode_retry(
+    config_id: ObjectId, chat_id: int, account_id: int | None = None
+) -> None:
+    collection = _collection(account_id)
+    config = await collection.find_one({"_id": config_id})
     if not config:
         return
     retries = dict(config.get("pending_group_retry_after", {}))
     if str(chat_id) not in retries:
         return
     retries.pop(str(chat_id))
-    await _collection().update_one(
+    await collection.update_one(
         {"_id": config_id},
         {"$set": {"pending_group_retry_after": retries}},
     )
 
 
-async def _mark_group_complete(config_id: ObjectId, chat_id: int) -> None:
-    await _collection().update_one(
+async def _mark_group_complete(
+    config_id: ObjectId, chat_id: int, account_id: int | None = None
+) -> None:
+    await _collection(account_id).update_one(
         {"_id": config_id},
         {"$addToSet": {"pending_completed_group_ids": chat_id}},
     )
 
 
 async def _remove_unavailable_group(
-    config: dict, chat_id: int, error: str, group_title: str = ""
+    config: dict,
+    chat_id: int,
+    error: str,
+    group_title: str = "",
+    account_id: int | None = None,
 ) -> None:
-    current = await _collection().find_one({"_id": config["_id"]})
+    collection = _collection(account_id)
+    current = await collection.find_one({"_id": config["_id"]})
     if not current:
         return
 
@@ -378,13 +422,14 @@ async def _remove_unavailable_group(
             for key, value in current.get("pending_group_retry_after", {}).items()
             if key != str(chat_id)
         }
-    await _collection().update_one(
+    await collection.update_one(
         {"_id": config["_id"]},
         {"$set": fields},
     )
     await _write_log(
         config,
         "group_removed",
+        account_id=account_id,
         chat_id=chat_id,
         group_title=group_title,
         reason=error,
@@ -397,7 +442,14 @@ async def _remove_unavailable_group(
     )
 
 
-async def _pause_after_wait(config: dict, wait_seconds: int, reason: str, bot=None) -> None:
+async def _pause_after_wait(
+    config: dict,
+    wait_seconds: int,
+    reason: str,
+    bot=None,
+    account_id: int | None = None,
+    client=None,
+) -> None:
     now = _now()
     wait_seconds = max(0, int(wait_seconds))
     resume_after = now + timedelta(seconds=wait_seconds)
@@ -412,22 +464,26 @@ async def _pause_after_wait(config: dict, wait_seconds: int, reason: str, bot=No
         fields["auto_resume"] = True
     else:
         update["$unset"] = {"auto_resume": ""}
-    result = await _collection().update_one(
+    collection = _collection(account_id)
+    result = await collection.update_one(
         {"_id": config["_id"], "status": "running"},
         update,
     )
     if reason == "FloodWait":
-        await _persist_floodwait_cooldown(wait_seconds, now)
+        await _persist_floodwait_cooldown(
+            wait_seconds, now, account_id=account_id
+        )
     await _write_log(
         config,
         "paused",
+        account_id=account_id,
         reason=reason,
         wait_seconds=wait_seconds,
         resume_after=resume_after,
     )
     if reason == "FloodWait" and result.matched_count and bot is not None:
         config.update(fields)
-        if _ensure_recovery_job(config, bot):
+        if _ensure_recovery_job(config, bot, _resolve_account_id(account_id), client):
             log.info(
                 "Auto-rotation %s FloodWait recovery scheduled for %s",
                 config["_id"],
@@ -442,17 +498,24 @@ async def _pause_after_wait(config: dict, wait_seconds: int, reason: str, bot=No
     )
 
 
-async def _pause_for_invalid_config(config: dict, error: str) -> None:
-    await _collection().update_one(
+async def _pause_for_invalid_config(
+    config: dict, error: str, account_id: int | None = None
+) -> None:
+    await _collection(account_id).update_one(
         {"_id": config["_id"]},
         {"$set": {"status": "paused", "last_error": error, "updated_at": _now()},
          "$unset": {"auto_resume": ""}},
     )
-    await _write_log(config, "paused", error=error)
+    await _write_log(config, "paused", account_id=account_id, error=error)
     log.error("Auto-rotation %s paused: %s", config["_id"], error)
 
 
-async def _finish_cycle(config: dict, message: dict, selected_index: int) -> int:
+async def _finish_cycle(
+    config: dict,
+    message: dict,
+    selected_index: int,
+    account_id: int | None = None,
+) -> int:
     next_index = (selected_index + 1) % len(config["message_ids"])
     now = _now()
     interval = int(config["interval_seconds"])
@@ -461,7 +524,7 @@ async def _finish_cycle(config: dict, message: dict, selected_index: int) -> int
     if next_run_at <= now:
         missed_intervals = int((now - next_run_at).total_seconds() // interval) + 1
         next_run_at += timedelta(seconds=interval * missed_intervals)
-    await _collection().update_one(
+    await _collection(account_id).update_one(
         {"_id": config["_id"]},
         {
             "$set": {
@@ -482,7 +545,10 @@ async def _finish_cycle(config: dict, message: dict, selected_index: int) -> int
     return interval
 
 
-async def _run_private_test(config: dict, bot, messages: list[dict]) -> int:
+async def _run_private_test(
+    config: dict, bot, messages: list[dict], account_id: int | None = None
+) -> int:
+    account_id = _resolve_account_id(account_id)
     selected_index = next_message_index(
         config["message_ids"],
         int(config.get("next_message_index", 0)),
@@ -490,13 +556,31 @@ async def _run_private_test(config: dict, bot, messages: list[dict]) -> int:
     )
     message = messages[selected_index]
     await _send_private_test(bot, message)
-    await _write_log(config, "test_sent", message_id=str(message["_id"]), chat_id=OWNER_ID)
+    await _write_log(
+        config,
+        "test_sent",
+        account_id=account_id,
+        message_id=str(message["_id"]),
+        chat_id=OWNER_ID,
+    )
     log.info("Auto-rotation %s privately tested message %s", config["_id"], message["_id"])
-    return await _finish_cycle(config, message, selected_index)
+    return await _finish_cycle(config, message, selected_index, account_id)
 
 
-async def _run_group_cycle(config: dict, bot, messages: list[dict]) -> int:
-    db = get_db()
+async def _run_group_cycle(
+    config: dict,
+    bot,
+    messages: list[dict],
+    account_id: int | None = None,
+    client=None,
+) -> int:
+    account_id = _resolve_account_id(account_id)
+    if client is None:
+        from core.accounts import account_manager
+
+        client = account_manager.get_client(account_id)
+    db = get_db(account_id)
+    collection = _collection(account_id)
     config_id = config["_id"]
     group_ids = list(config.get("group_ids", []))
     pending_message_id = config.get("pending_message_id")
@@ -509,6 +593,7 @@ async def _run_group_cycle(config: dict, bot, messages: list[dict]) -> int:
             await _pause_for_invalid_config(
                 config,
                 f"Pending saved message {pending_message_id} was deleted; edit the message selection.",
+                account_id,
             )
             return 0
         message_index = int(config.get("pending_message_index", 0))
@@ -520,7 +605,7 @@ async def _run_group_cycle(config: dict, bot, messages: list[dict]) -> int:
         )
         message = messages[message_index]
         pending_groups = group_ids
-        await _collection().update_one(
+        await collection.update_one(
             {"_id": config_id},
             {"$set": {
                 "pending_message_id": message["_id"],
@@ -546,19 +631,24 @@ async def _run_group_cycle(config: dict, bot, messages: list[dict]) -> int:
 
     async def deliver_group(chat_id: int) -> str:
         try:
-            await _send_group(bot, chat_id, message)
+            await _send_group(client, bot, chat_id, message, account_id)
         except FloodWait as exc:
-            await _pause_after_wait(config, int(exc.value), "FloodWait", bot)
+            await _pause_after_wait(
+                config, int(exc.value), "FloodWait", bot, account_id, client
+            )
             return "floodwait"
         except SlowmodeWait as exc:
             wait_seconds = int(exc.value)
             retry_after = _now() + timedelta(seconds=wait_seconds)
-            if not await _persist_group_slowmode_retry(config_id, chat_id, retry_after):
+            if not await _persist_group_slowmode_retry(
+                config_id, chat_id, retry_after, account_id
+            ):
                 return "stopped"
             retry_after_by_group[str(chat_id)] = retry_after
             await _write_log(
                 config,
                 "group_slowmode_wait",
+                account_id=account_id,
                 chat_id=chat_id,
                 wait_seconds=wait_seconds,
                 retry_after=retry_after,
@@ -577,22 +667,27 @@ async def _run_group_cycle(config: dict, bot, messages: list[dict]) -> int:
                 chat_id,
                 error,
                 group_by_id[chat_id].get("title", ""),
+                account_id,
             )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
-            await _write_log(config, "group_error", chat_id=chat_id, error=error)
+            await _write_log(
+                config, "group_error", account_id=account_id,
+                chat_id=chat_id, error=error,
+            )
             log.exception("Auto-rotation %s failed for group %s", config_id, chat_id)
         else:
             await _write_log(
                 config,
                 "group_sent",
+                account_id=account_id,
                 chat_id=chat_id,
                 group_title=group_by_id[chat_id].get("title", ""),
                 message_id=str(message["_id"]),
             )
             log.info("Auto-rotation %s sent message to group %s", config_id, chat_id)
-        await _clear_group_slowmode_retry(config_id, chat_id)
-        await _mark_group_complete(config_id, chat_id)
+        await _clear_group_slowmode_retry(config_id, chat_id, account_id)
+        await _mark_group_complete(config_id, chat_id, account_id)
         completed.add(chat_id)
         return "complete"
 
@@ -601,14 +696,17 @@ async def _run_group_cycle(config: dict, bot, messages: list[dict]) -> int:
             continue
         if chat_id not in group_by_id:
             error = "Group is missing from the synced group list."
-            await _remove_unavailable_group(config, chat_id, error)
-            await _mark_group_complete(config_id, chat_id)
+            await _remove_unavailable_group(config, chat_id, error, account_id=account_id)
+            await _mark_group_complete(config_id, chat_id, account_id)
             completed.add(chat_id)
             continue
         if chat_id in inactive or chat_id in blacklisted:
             error = "Group is inactive or blacklisted."
-            await _write_log(config, "group_skipped", chat_id=chat_id, error=error)
-            await _mark_group_complete(config_id, chat_id)
+            await _write_log(
+                config, "group_skipped", account_id=account_id,
+                chat_id=chat_id, error=error,
+            )
+            await _mark_group_complete(config_id, chat_id, account_id)
             completed.add(chat_id)
             continue
         retry_after = _to_datetime(retry_after_by_group.get(str(chat_id)))
@@ -631,7 +729,7 @@ async def _run_group_cycle(config: dict, bot, messages: list[dict]) -> int:
         delay = (next_retry - _now()).total_seconds()
         if delay > 0:
             await asyncio.sleep(delay)
-        current = await _collection().find_one({"_id": config_id}, {"status": 1})
+        current = await collection.find_one({"_id": config_id}, {"status": 1})
         if not current or current.get("status") != "running":
             return 0
         now = _now()
@@ -642,10 +740,10 @@ async def _run_group_cycle(config: dict, bot, messages: list[dict]) -> int:
             if outcome in {"floodwait", "stopped"}:
                 return 0
 
-    interval = await _finish_cycle(config, message, message_index)
-    current = await _collection().find_one({"_id": config_id}, {"group_ids": 1})
+    interval = await _finish_cycle(config, message, message_index, account_id)
+    current = await collection.find_one({"_id": config_id}, {"group_ids": 1})
     if current is not None and not current.get("group_ids"):
-        result = await _collection().update_one(
+        result = await collection.update_one(
             {"_id": config_id, "status": "running", "group_ids": []},
             {"$set": {
                 "status": "paused",
@@ -654,7 +752,10 @@ async def _run_group_cycle(config: dict, bot, messages: list[dict]) -> int:
             }},
         )
         if result.matched_count:
-            await _write_log(config, "paused", reason="no_available_groups")
+            await _write_log(
+                config, "paused", account_id=account_id,
+                reason="no_available_groups",
+            )
             log.warning(
                 "Auto-rotation %s paused because no selected groups remain available",
                 config_id,
@@ -662,11 +763,17 @@ async def _run_group_cycle(config: dict, bot, messages: list[dict]) -> int:
     return interval
 
 
-async def _run_config(config_id: ObjectId, bot) -> None:
-    key = _config_key(config_id)
+async def _run_config(
+    account_id: int,
+    client,
+    config_id: ObjectId,
+    bot,
+) -> None:
+    key = _config_key(config_id, account_id)
     try:
         while True:
-            config = await _collection().find_one({"_id": config_id})
+            collection = _collection(account_id)
+            config = await collection.find_one({"_id": config_id})
             if not config or config.get("status") != "running":
                 return
 
@@ -676,66 +783,90 @@ async def _run_config(config_id: ObjectId, bot) -> None:
                 if delay > 0:
                     await asyncio.sleep(delay)
 
-            config = await _collection().find_one({"_id": config_id})
+            config = await collection.find_one({"_id": config_id})
             if not config or config.get("status") != "running":
                 return
 
             try:
-                messages = await _load_selected_messages(config)
+                messages = await _load_selected_messages(config, account_id)
                 if config.get("test_mode"):
-                    await _run_private_test(config, bot, messages)
+                    await _run_private_test(config, bot, messages, account_id)
                 else:
-                    await _run_group_cycle(config, bot, messages)
+                    await _run_group_cycle(config, bot, messages, account_id, client)
             except ValueError as exc:
-                await _pause_for_invalid_config(config, str(exc))
+                await _pause_for_invalid_config(config, str(exc), account_id)
                 return
 
-            refreshed = await _collection().find_one({"_id": config_id}, {"status": 1})
+            refreshed = await collection.find_one({"_id": config_id}, {"status": 1})
             if not refreshed or refreshed.get("status") != "running":
                 return
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        config = await _collection().find_one({"_id": config_id})
+        config = await _collection(account_id).find_one({"_id": config_id})
         if config:
-            await _pause_for_invalid_config(config, f"{type(exc).__name__}: {exc}")
+            await _pause_for_invalid_config(
+                config, f"{type(exc).__name__}: {exc}", account_id
+            )
         log.exception("Auto-rotation task %s failed", key)
     finally:
         if _jobs.get(key) is asyncio.current_task():
             _jobs.pop(key, None)
 
 
-def _ensure_job(config: dict, bot) -> bool:
-    key = _config_key(config["_id"])
+def _ensure_job(
+    config: dict,
+    bot,
+    account_id: int | None = None,
+    client=None,
+) -> bool:
+    account_id = _resolve_account_id(account_id)
+    if client is None:
+        from core.accounts import account_manager
+
+        client = account_manager.get_client(account_id)
+    key = _config_key(config["_id"], account_id)
     existing = _jobs.get(key)
     if existing and not existing.done():
         return False
     _jobs[key] = asyncio.create_task(
-        _run_config(config["_id"], bot),
+        _run_config(account_id, client, config["_id"], bot),
         name=f"autorotate-{key}",
     )
     return True
 
 
-async def _cancel_job(config_id: ObjectId) -> None:
-    task = _jobs.pop(_config_key(config_id), None)
+async def _cancel_job(
+    config_id: ObjectId, account_id: int | None = None
+) -> None:
+    account_id = _resolve_account_id(account_id)
+    task = _jobs.pop(_config_key(config_id, account_id), None)
     if task and not task.done():
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def _cancel_recovery_job(config_id: ObjectId) -> None:
-    task = _recovery_jobs.pop(_config_key(config_id), None)
+async def _cancel_recovery_job(
+    config_id: ObjectId, account_id: int | None = None
+) -> None:
+    account_id = _resolve_account_id(account_id)
+    task = _recovery_jobs.pop(_config_key(config_id, account_id), None)
     if task and not task.done() and task is not asyncio.current_task():
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def _recover_after_floodwait(config_id: ObjectId, bot) -> None:
-    key = _config_key(config_id)
+async def _recover_after_floodwait(
+    account_id: int,
+    client,
+    config_id: ObjectId,
+    bot,
+) -> None:
+    key = _config_key(config_id, account_id)
+    collection = _collection(account_id)
     try:
         while True:
-            config = await _collection().find_one({"_id": config_id})
+            config = await collection.find_one({"_id": config_id})
             if (
                 not config
                 or config.get("status") != "paused"
@@ -761,7 +892,7 @@ async def _recover_after_floodwait(config_id: ObjectId, bot) -> None:
             if previous_job and not previous_job.done() and previous_job is not asyncio.current_task():
                 await asyncio.gather(previous_job, return_exceptions=True)
 
-            config = await _collection().find_one({"_id": config_id})
+            config = await collection.find_one({"_id": config_id})
             if (
                 not config
                 or config.get("status") != "paused"
@@ -771,9 +902,11 @@ async def _recover_after_floodwait(config_id: ObjectId, bot) -> None:
                 log.info("Auto-rotation %s FloodWait recovery cancelled before resume", key)
                 return
 
-            error = await _validate_for_start(config, bool(config.get("test_mode")))
+            error = await _validate_for_start(
+                config, bool(config.get("test_mode")), account_id
+            )
             if error:
-                await _collection().update_one(
+                await collection.update_one(
                     {
                         "_id": config_id,
                         "status": "paused",
@@ -783,13 +916,16 @@ async def _recover_after_floodwait(config_id: ObjectId, bot) -> None:
                     {"$set": {"last_error": error, "updated_at": _now()},
                      "$unset": {"auto_resume": ""}},
                 )
-                await _write_log(config, "recovery_failed", reason="FloodWait", error=error)
+                await _write_log(
+                    config, "recovery_failed", account_id=account_id,
+                    reason="FloodWait", error=error,
+                )
                 log.error("Auto-rotation %s FloodWait recovery not resumed: %s", key, error)
                 return
 
-            if await _is_duplicate(config):
+            if await _is_duplicate(config, account_id):
                 error = "An identical rotation configuration already exists."
-                await _collection().update_one(
+                await collection.update_one(
                     {
                         "_id": config_id,
                         "status": "paused",
@@ -799,11 +935,14 @@ async def _recover_after_floodwait(config_id: ObjectId, bot) -> None:
                     {"$set": {"last_error": error, "updated_at": _now()},
                      "$unset": {"auto_resume": ""}},
                 )
-                await _write_log(config, "recovery_failed", reason="FloodWait", error=error)
+                await _write_log(
+                    config, "recovery_failed", account_id=account_id,
+                    reason="FloodWait", error=error,
+                )
                 log.error("Auto-rotation %s FloodWait recovery not resumed: %s", key, error)
                 return
 
-            result = await _collection().update_one(
+            result = await collection.update_one(
                 {
                     "_id": config_id,
                     "status": "paused",
@@ -823,15 +962,18 @@ async def _recover_after_floodwait(config_id: ObjectId, bot) -> None:
             config.update({"status": "running", "auto_resume": False})
             if _recovery_jobs.get(key) is asyncio.current_task():
                 _recovery_jobs.pop(key, None)
-            if not _ensure_job(config, bot):
+            if not _ensure_job(config, bot, account_id, client):
                 log.info("Auto-rotation %s FloodWait recovery continued its existing scheduler job", key)
-            current = await _collection().find_one({"_id": config_id}, {"status": 1})
+            current = await collection.find_one({"_id": config_id}, {"status": 1})
             if current and current.get("status") != "running":
-                await _cancel_job(config_id)
+                await _cancel_job(config_id, account_id)
                 log.info("Auto-rotation %s remained paused after FloodWait recovery", key)
                 return
 
-            await _write_log(config, "resumed", reason="FloodWait", resume_after=resume_after)
+            await _write_log(
+                config, "resumed", account_id=account_id,
+                reason="FloodWait", resume_after=resume_after,
+            )
             log.info("Auto-rotation %s resumed after FloodWait at %s", key, _now().isoformat())
             return
     except asyncio.CancelledError:
@@ -843,23 +985,33 @@ async def _recover_after_floodwait(config_id: ObjectId, bot) -> None:
             _recovery_jobs.pop(key, None)
 
 
-def _ensure_recovery_job(config: dict, bot) -> bool:
-    key = _config_key(config["_id"])
+def _ensure_recovery_job(
+    config: dict, bot, account_id: int | None = None, client=None
+) -> bool:
+    account_id = _resolve_account_id(account_id)
+    if client is None:
+        from core.accounts import account_manager
+
+        client = account_manager.get_client(account_id)
+    key = _config_key(config["_id"], account_id)
     existing = _recovery_jobs.get(key)
     if existing and not existing.done():
         return False
     _recovery_jobs[key] = asyncio.create_task(
-        _recover_after_floodwait(config["_id"], bot),
+        _recover_after_floodwait(account_id, client, config["_id"], bot),
         name=f"autorotate-recovery-{key}",
     )
     return True
 
 
-async def _validate_for_start(config: dict, test_mode: bool) -> str | None:
+async def _validate_for_start(
+    config: dict, test_mode: bool, account_id: int | None = None
+) -> str | None:
+    account_id = _resolve_account_id(account_id)
     if not config.get("message_ids"):
         return "Select at least one saved message before starting."
     try:
-        await _load_selected_messages(config)
+        await _load_selected_messages(config, account_id)
     except ValueError as exc:
         return str(exc)
     interval = int(config.get("interval_seconds", 0))
@@ -874,7 +1026,7 @@ async def _validate_for_start(config: dict, test_mode: bool) -> str | None:
     if not group_ids:
         return "Select at least one authorized group before starting."
 
-    db = get_db()
+    db = get_db(account_id)
     groups = await db.groups.find({"chat_id": {"$in": group_ids}}, {"chat_id": 1}).to_list(len(group_ids))
     known_ids = {group["chat_id"] for group in groups}
     missing = [chat_id for chat_id in group_ids if chat_id not in known_ids]
@@ -893,8 +1045,10 @@ async def _validate_for_start(config: dict, test_mode: bool) -> str | None:
     return None
 
 
-async def _is_duplicate(config: dict) -> bool:
-    candidates = await _collection().find({"_id": {"$ne": config["_id"]}}).to_list(None)
+async def _is_duplicate(config: dict, account_id: int | None = None) -> bool:
+    candidates = await _collection(account_id).find(
+        {"_id": {"$ne": config["_id"]}}
+    ).to_list(None)
     current_signature = _duplicate_signature(config)
     for candidate in candidates:
         if _duplicate_signature(candidate) == current_signature:
@@ -913,9 +1067,19 @@ def _duplicate_signature(config: dict) -> tuple:
     )
 
 
-async def start_config(config_id: str, bot, test_mode: bool = False) -> tuple[bool, str]:
+async def start_config(
+    config_id: str,
+    bot,
+    test_mode: bool = False,
+    account_id: int | None = None,
+) -> tuple[bool, str]:
+    account_id = _resolve_account_id(account_id)
+    from core.accounts import account_manager
+
+    client = account_manager.get_client(account_id)
+    collection = _collection(account_id)
     object_id = parse_config_id(config_id)
-    config = await _collection().find_one({"_id": object_id})
+    config = await collection.find_one({"_id": object_id})
     if not config:
         return False, "Configuration not found."
     if config.get("status") == "running":
@@ -923,12 +1087,12 @@ async def start_config(config_id: str, bot, test_mode: bool = False) -> tuple[bo
     resume_after = _to_datetime(config.get("resume_after"))
     if resume_after and resume_after > _now():
         return False, f"Telegram cooldown is active until {resume_after.strftime('%Y-%m-%d %H:%M:%S UTC')}."
-    error = await _validate_for_start(config, test_mode)
+    error = await _validate_for_start(config, test_mode, account_id)
     if error:
         return False, error
     mode_changed = bool(config.get("test_mode")) != test_mode
     config["test_mode"] = test_mode
-    if await _is_duplicate(config):
+    if await _is_duplicate(config, account_id):
         return False, "An identical rotation configuration already exists."
 
     updates = {
@@ -950,49 +1114,62 @@ async def start_config(config_id: str, bot, test_mode: bool = False) -> tuple[bo
     if mode_changed or not has_pending_cycle:
         updates["next_run_at"] = _now()
         updates["pending_group_retry_after"] = {}
-    await _collection().update_one(
+    await collection.update_one(
         {"_id": object_id},
         {"$set": updates, "$unset": {"resume_after": "", "auto_resume": ""}},
     )
-    await _cancel_recovery_job(object_id)
+    await _cancel_recovery_job(object_id, account_id)
     config.update(updates)
-    if not _ensure_job(config, bot):
+    if not _ensure_job(config, bot, account_id, client):
         return False, "A scheduler job for this configuration is already running."
-    await _write_log(config, "started", test_mode=test_mode)
+    await _write_log(
+        config, "started", account_id=account_id, test_mode=test_mode
+    )
     return True, "Private test started." if test_mode else "Group rotation started."
 
 
-async def pause_config(config_id: str) -> bool:
+async def pause_config(config_id: str, account_id: int | None = None) -> bool:
+    account_id = _resolve_account_id(account_id)
+    collection = _collection(account_id)
     object_id = parse_config_id(config_id)
-    result = await _collection().update_one(
+    result = await collection.update_one(
         {"_id": object_id, "status": "running"},
         {"$set": {"status": "paused", "updated_at": _now()},
          "$unset": {"auto_resume": ""}},
     )
     if result.modified_count:
-        await _cancel_job(object_id)
-        await _cancel_recovery_job(object_id)
-        config = await _collection().find_one({"_id": object_id})
+        await _cancel_job(object_id, account_id)
+        await _cancel_recovery_job(object_id, account_id)
+        config = await collection.find_one({"_id": object_id})
         if config:
-            await _write_log(config, "paused")
+            await _write_log(config, "paused", account_id=account_id)
         return True
-    result = await _collection().update_one(
+    result = await collection.update_one(
         {"_id": object_id, "status": "paused", "auto_resume": True},
         {"$set": {"updated_at": _now()}, "$unset": {"auto_resume": ""}},
     )
     if result.modified_count:
-        await _cancel_recovery_job(object_id)
-        config = await _collection().find_one({"_id": object_id})
+        await _cancel_recovery_job(object_id, account_id)
+        config = await collection.find_one({"_id": object_id})
         if config:
-            await _write_log(config, "paused", reason="manual")
+            await _write_log(
+                config, "paused", account_id=account_id, reason="manual"
+            )
         log.info("Auto-rotation %s FloodWait recovery cancelled by manual pause", object_id)
         return True
     return False
 
 
-async def resume_config(config_id: str, bot) -> tuple[bool, str]:
+async def resume_config(
+    config_id: str, bot, account_id: int | None = None
+) -> tuple[bool, str]:
+    account_id = _resolve_account_id(account_id)
+    from core.accounts import account_manager
+
+    client = account_manager.get_client(account_id)
+    collection = _collection(account_id)
     object_id = parse_config_id(config_id)
-    config = await _collection().find_one({"_id": object_id})
+    config = await collection.find_one({"_id": object_id})
     if not config:
         return False, "Configuration not found."
     if config.get("status") != "paused":
@@ -1000,34 +1177,43 @@ async def resume_config(config_id: str, bot) -> tuple[bool, str]:
     resume_after = _to_datetime(config.get("resume_after"))
     if resume_after and resume_after > _now():
         return False, f"Telegram cooldown is active until {resume_after.strftime('%Y-%m-%d %H:%M:%S UTC')}."
-    error = await _validate_for_start(config, bool(config.get("test_mode")))
+    error = await _validate_for_start(
+        config, bool(config.get("test_mode")), account_id
+    )
     if error:
         return False, error
     config["status"] = "running"
-    if await _is_duplicate(config):
+    if await _is_duplicate(config, account_id):
         return False, "An identical rotation configuration already exists."
-    await _collection().update_one(
+    await collection.update_one(
         {"_id": object_id},
         {"$set": {"status": "running", "updated_at": _now(), "last_error": None},
          "$unset": {"resume_after": "", "auto_resume": ""}},
     )
-    await _cancel_recovery_job(object_id)
-    if not _ensure_job(config, bot):
-        await _collection().update_one(
+    await _cancel_recovery_job(object_id, account_id)
+    if not _ensure_job(config, bot, account_id, client):
+        await collection.update_one(
             {"_id": object_id},
             {"$set": {"status": "paused", "updated_at": _now()}},
         )
         return False, "A scheduler job for this configuration is already running."
-    await _write_log(config, "resumed", test_mode=bool(config.get("test_mode")))
+    await _write_log(
+        config,
+        "resumed",
+        account_id=account_id,
+        test_mode=bool(config.get("test_mode")),
+    )
     return True, "Configuration resumed."
 
 
-async def stop_config(config_id: str) -> bool:
+async def stop_config(config_id: str, account_id: int | None = None) -> bool:
+    account_id = _resolve_account_id(account_id)
+    collection = _collection(account_id)
     object_id = parse_config_id(config_id)
-    config = await _collection().find_one({"_id": object_id})
+    config = await collection.find_one({"_id": object_id})
     if not config:
         return False
-    await _collection().update_one(
+    await collection.update_one(
         {"_id": object_id},
         {"$set": {
             "status": "stopped",
@@ -1035,39 +1221,55 @@ async def stop_config(config_id: str) -> bool:
         }, "$unset": {"auto_resume": ""}},
         upsert=False,
     )
-    await _cancel_job(object_id)
-    await _cancel_recovery_job(object_id)
-    await _write_log(config, "stopped")
+    await _cancel_job(object_id, account_id)
+    await _cancel_recovery_job(object_id, account_id)
+    await _write_log(config, "stopped", account_id=account_id)
     return True
 
 
-async def delete_config(config_id: str) -> bool:
+async def delete_config(config_id: str, account_id: int | None = None) -> bool:
+    account_id = _resolve_account_id(account_id)
+    collection = _collection(account_id)
     object_id = parse_config_id(config_id)
-    await _cancel_job(object_id)
-    await _cancel_recovery_job(object_id)
-    result = await _collection().delete_one({"_id": object_id})
+    await _cancel_job(object_id, account_id)
+    await _cancel_recovery_job(object_id, account_id)
+    result = await collection.delete_one({"_id": object_id})
     return result.deleted_count > 0
 
 
-async def restore_running_configs(bot) -> int:
-    configs = await _collection().find({"status": "running"}).sort("_id", 1).to_list(None)
+async def restore_running_configs(
+    bot,
+    account_id: int | None = None,
+    client=None,
+) -> int:
+    account_id = _resolve_account_id(account_id)
+    if client is None:
+        from core.accounts import account_manager
+
+        client = account_manager.get_client(account_id)
+    collection = _collection(account_id)
+    configs = await collection.find({"status": "running"}).sort("_id", 1).to_list(None)
     restored = 0
     seen_signatures = set()
     for config in configs:
         test_mode = bool(config.get("test_mode"))
-        error = await _validate_for_start(config, test_mode)
+        error = await _validate_for_start(config, test_mode, account_id)
         if error:
-            await _pause_for_invalid_config(config, error)
+            await _pause_for_invalid_config(config, error, account_id)
             continue
         signature = _duplicate_signature(config)
         if signature in seen_signatures:
-            await _pause_for_invalid_config(config, "Duplicate running configuration; another identical configuration was restored.")
+            await _pause_for_invalid_config(
+                config,
+                "Duplicate running configuration; another identical configuration was restored.",
+                account_id,
+            )
             continue
         seen_signatures.add(signature)
-        if _ensure_job(config, bot):
+        if _ensure_job(config, bot, account_id, client):
             restored += 1
             log.info("Restored auto-rotation configuration %s", config["_id"])
-    pending_recoveries = await _collection().find(
+    pending_recoveries = await collection.find(
         {"status": "paused", "auto_resume": True}
     ).to_list(None)
     for config in pending_recoveries:
@@ -1077,7 +1279,7 @@ async def restore_running_configs(bot) -> int:
                 config["_id"],
             )
             continue
-        if _ensure_recovery_job(config, bot):
+        if _ensure_recovery_job(config, bot, account_id, client):
             log.info(
                 "Restored Auto-rotation %s FloodWait recovery for %s",
                 config["_id"],
@@ -1100,9 +1302,12 @@ async def shutdown() -> None:
 
 
 async def shutdown_account(account_id: int) -> None:
-    with account_context(account_id):
-        configs = await _collection().find({}, {"_id": 1}).to_list(None)
-    keys = {str(config["_id"]) for config in configs}
+    account_id = int(account_id)
+    prefix = f"{account_id}:"
+    keys = {
+        key for key in (*_jobs.keys(), *_recovery_jobs.keys())
+        if key.startswith(prefix)
+    }
     tasks = []
     for key in keys:
         task = _jobs.pop(key, None)
@@ -1116,18 +1321,17 @@ async def shutdown_account(account_id: int) -> None:
             task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
-    with account_context(account_id):
-        await get_db().autorotate_configs.update_many(
-            {"$or": [{"status": "running"}, {"auto_resume": True}]},
-            {
-                "$set": {
-                    "status": "paused",
-                    "last_error": "Account was disconnected or removed; review before resuming.",
-                    "updated_at": _now(),
-                },
-                "$unset": {"auto_resume": ""},
+    await get_db(account_id).autorotate_configs.update_many(
+        {"$or": [{"status": "running"}, {"auto_resume": True}]},
+        {
+            "$set": {
+                "status": "paused",
+                "last_error": "Account was disconnected or removed; review before resuming.",
+                "updated_at": _now(),
             },
-        )
+            "$unset": {"auto_resume": ""},
+        },
+    )
     _group_send_locks.pop(int(account_id), None)
     for cache_key in [key for key in _media_cache if key[0] == int(account_id)]:
         _media_cache.pop(cache_key, None)

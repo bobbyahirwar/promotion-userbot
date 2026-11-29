@@ -103,7 +103,9 @@ async def main():
                     f"✅ Account {account_id} groups validated: {kept} kept, {removed} removed."
                 )
                 await restore_state(bot_app.bot, account_id)
-                restored = await autorotate.restore_running_configs(bot_app.bot)
+                restored = await autorotate.restore_running_configs(
+                    bot_app.bot, account_id, client
+                )
                 print(f"✅ Account {account_id} AutoRotate configurations restored: {restored}")
         except Exception as exc:
             print(

@@ -24,6 +24,7 @@ os.environ.update({
 })
 
 from handlers import autorotate as ui
+from core.account_context import account_context
 
 if _IMPORT_LOOP:
     _IMPORT_LOOP.close()
@@ -56,14 +57,51 @@ class _MemoryCollection:
                 selected = [document for document in selected if document.get(key) == expected]
         return _MemoryCursor(selected)
 
+    async def count_documents(self, query=None):
+        return len(self.documents)
+
 
 class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.account_scope = account_context(101)
+        self.account_scope.__enter__()
         ui._ui_drafts.clear()
         ui._custom_interval_inputs.clear()
         ui._callback_ids.clear()
         ui._callback_order.clear()
         ui._callback_locks.clear()
+        self.account_patches = [
+            patch.object(ui.account_manager, "selected_account_id", 101),
+            patch.object(
+                ui.account_manager,
+                "list_accounts",
+                new=AsyncMock(return_value=[
+                    {"account_id": 101, "name": "Shreya"},
+                    {"account_id": 202, "name": "reporter"},
+                ]),
+            ),
+            patch.object(
+                ui.account_manager,
+                "get_client",
+                return_value=SimpleNamespace(is_connected=True),
+            ),
+            patch.object(
+                ui,
+                "get_db",
+                return_value=SimpleNamespace(
+                    autorotate_configs=_MemoryCollection([]),
+                    groups=_MemoryCollection([]),
+                    messages=_MemoryCollection([]),
+                ),
+            ),
+        ]
+        for account_patch in self.account_patches:
+            account_patch.start()
+
+    def tearDown(self):
+        for account_patch in reversed(self.account_patches):
+            account_patch.stop()
+        self.account_scope.__exit__(None, None, None)
 
     def test_multi_select_select_all_clear_and_pagination(self):
         selection = ui._toggle_selection([1], 2)
@@ -75,18 +113,38 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ui._page_bounds(21, 2), (16, 21, 3))
         self.assertLessEqual(len(ui._callback("gt", 7, 2).encode()), 64)
 
-    async def test_main_command_displays_four_inline_menu_actions(self):
+    async def test_main_command_displays_account_picker_without_starting_rotation(self):
         message = SimpleNamespace(reply_text=AsyncMock())
         update = SimpleNamespace(effective_message=message)
         await ui.cmd_autorotate_menu(update, SimpleNamespace())
         args, kwargs = message.reply_text.await_args
-        self.assertEqual(args[0], "Auto Message Rotation")
+        self.assertIn("Select an account", args[0])
+        self.assertIn("Shreya (101)", args[0])
+        self.assertIn("reporter (202)", args[0])
         markup = kwargs["reply_markup"]
         labels = [button.text for row in markup.inline_keyboard for button in row]
-        self.assertIn("➕ Create New Configuration", labels)
-        self.assertIn("🗂 Manage Configurations", labels)
-        self.assertIn("🟢 Active Configurations", labels)
-        self.assertIn("❔ Help", labels)
+        self.assertTrue(any("Shreya" in label for label in labels))
+        self.assertTrue(any("reporter" in label for label in labels))
+
+    async def test_selecting_an_account_opens_only_its_dashboard_without_starting(self):
+        query = SimpleNamespace(
+            id="select-reporter",
+            data="ar:select:202",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+            from_user=SimpleNamespace(id=1),
+        )
+        update = SimpleNamespace(
+            callback_query=query,
+            effective_user=SimpleNamespace(id=1),
+        )
+        with patch.object(ui.autorotate, "start_config", new=AsyncMock()) as start:
+            await ui.callback_autorotate(update, SimpleNamespace())
+        text = query.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("Account: reporter (202)", text)
+        self.assertIn("Synced groups: 0", text)
+        self.assertIn("Saved messages: 0", text)
+        start.assert_not_awaited()
 
     async def test_group_toggle_and_select_all_use_callback_selection_state(self):
         ui._ui_drafts[1] = {
@@ -99,7 +157,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         groups = [{"chat_id": 101}, {"chat_id": 202}]
         query = SimpleNamespace(
             id="toggle",
-            data="ar:gt:101:0",
+            data="ar:101:gt:101:0",
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
             from_user=SimpleNamespace(id=1),
@@ -113,13 +171,13 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ui._ui_drafts[1]["group_ids"], [101])
 
         query.id = "select-all"
-        query.data = "ar:ga:0"
+        query.data = "ar:101:ga:0"
         with patch.object(ui, "_load_pickable_groups", new=AsyncMock(return_value=(groups, set()))):
             await ui.callback_autorotate(update, SimpleNamespace())
         self.assertEqual(ui._ui_drafts[1]["group_ids"], [101, 202])
 
         query.id = "clear"
-        query.data = "ar:gc:0"
+        query.data = "ar:101:gc:0"
         with patch.object(ui, "_load_pickable_groups", new=AsyncMock(return_value=(groups, set()))):
             await ui.callback_autorotate(update, SimpleNamespace())
         self.assertEqual(ui._ui_drafts[1]["group_ids"], [])
@@ -138,7 +196,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         }
         query = SimpleNamespace(
             id="message-toggle",
-            data="ar:mt:message-1:0",
+            data="ar:101:mt:message-1:0",
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
             from_user=SimpleNamespace(id=1),
@@ -152,13 +210,13 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ui._ui_drafts[1]["message_ids"], ["message-1"])
 
         query.id = "message-all"
-        query.data = "ar:ma:0"
+        query.data = "ar:101:ma:0"
         with patch.object(ui, "_load_pickable_messages", new=AsyncMock(return_value=messages)):
             await ui.callback_autorotate(update, SimpleNamespace())
         self.assertEqual(ui._ui_drafts[1]["message_ids"], ["message-1", "message-2"])
 
         query.id = "message-clear"
-        query.data = "ar:mc:0"
+        query.data = "ar:101:mc:0"
         with patch.object(ui, "_load_pickable_messages", new=AsyncMock(return_value=messages)):
             await ui.callback_autorotate(update, SimpleNamespace())
         self.assertEqual(ui._ui_drafts[1]["message_ids"], [])
@@ -180,7 +238,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         markup = kwargs["reply_markup"]
         buttons = [button for row in markup.inline_keyboard for button in row]
         self.assertTrue(any(button.text == "2/3" for button in buttons))
-        self.assertEqual(sum(button.callback_data.startswith("ar:gt:") for button in buttons), 8)
+        self.assertEqual(sum(button.callback_data.startswith("ar:101:gt:") for button in buttons), 8)
 
     async def test_message_picker_has_pagination_and_selection_count(self):
         messages = [
@@ -205,7 +263,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             for button in row
         ]
         self.assertTrue(any(button.text == "3/3" for button in buttons))
-        self.assertEqual(sum(button.callback_data.startswith("ar:mt:") for button in buttons), 1)
+        self.assertEqual(sum(button.callback_data.startswith("ar:101:mt:") for button in buttons), 1)
 
     async def test_non_owner_callback_is_rejected(self):
         query = SimpleNamespace(id="unauthorized", answer=AsyncMock())
@@ -228,7 +286,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         }
         query = SimpleNamespace(
             id="account-switch",
-            data="ar:gn:0",
+            data="ar:202:gn:0",
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
             from_user=SimpleNamespace(id=1),
@@ -241,7 +299,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             await ui.callback_autorotate(update, SimpleNamespace())
         self.assertNotIn(1, ui._ui_drafts)
         self.assertTrue(query.answer.await_args.kwargs["show_alert"])
-        self.assertIn("selected account changed", query.answer.await_args.kwargs["text"])
+        self.assertIn("belongs to another account", query.answer.await_args.kwargs["text"])
 
     async def test_interval_button_updates_new_draft_before_confirmation(self):
         draft = {
@@ -254,7 +312,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         ui._ui_drafts[1] = draft
         query = SimpleNamespace(
             id="interval",
-            data="ar:is:10",
+            data="ar:101:is:10",
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
             from_user=SimpleNamespace(id=1),
@@ -278,7 +336,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         }
         query = SimpleNamespace(
             id="interval-edit",
-            data="ar:is:20",
+            data="ar:101:is:20",
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
             from_user=SimpleNamespace(id=1),
@@ -292,7 +350,9 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             patch.object(ui, "_show_configuration", new=AsyncMock()),
         ):
             await ui.callback_autorotate(update, SimpleNamespace())
-        edit.assert_awaited_once_with("config-id", {"interval_seconds": 20})
+        edit.assert_awaited_once_with(
+            "config-id", {"interval_seconds": 20}, account_id=101
+        )
 
     async def test_five_second_interval_preset_is_saved_and_shown_in_summary(self):
         ui._ui_drafts[1] = {
@@ -302,7 +362,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         }
         query = SimpleNamespace(
             id="interval-five",
-            data="ar:is:5",
+            data="ar:101:is:5",
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
             from_user=SimpleNamespace(id=1),
@@ -316,7 +376,9 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             patch.object(ui, "_show_configuration", new=AsyncMock()),
         ):
             await ui.callback_autorotate(update, SimpleNamespace())
-        edit.assert_awaited_once_with("config-id", {"interval_seconds": 5})
+        edit.assert_awaited_once_with(
+            "config-id", {"interval_seconds": 5}, account_id=101
+        )
         self.assertEqual(ui._interval_label(5), "5 seconds")
 
     async def test_creation_summary_formats_the_selected_interval(self):
@@ -369,7 +431,9 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             patch.object(ui, "_show_configuration", new=AsyncMock()),
         ):
             await ui._handle_custom_interval(update, SimpleNamespace(bot=bot))
-        edit.assert_awaited_once_with("config-id", {"interval_seconds": 47})
+        edit.assert_awaited_once_with(
+            "config-id", {"interval_seconds": 47}, account_id=101
+        )
         self.assertNotIn(1, ui._custom_interval_inputs)
 
     async def test_configuration_creation_persists_only_the_staged_selection(self):
@@ -388,11 +452,12 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await ui._save_new_config(draft)
         self.assertEqual(result, config)
-        create.assert_awaited_once_with("Rotation")
+        create.assert_awaited_once_with("Rotation", 101)
         self.assertEqual(edit.await_args.args[1]["group_ids"], [101, 202])
         self.assertEqual(edit.await_args.args[1]["message_ids"], ["one", "two"])
         self.assertEqual(edit.await_args.args[1]["interval_seconds"], 120)
         self.assertEqual(edit.await_args.args[1]["status"], "stopped")
+        self.assertEqual(edit.await_args.kwargs["account_id"], 101)
 
     async def test_multi_select_callback_flow_saves_and_displays_selected_messages(self):
         groups = [{"chat_id": 101, "title": "First"}, {"chat_id": 202, "title": "Second"}]
@@ -414,13 +479,13 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             messages=_MemoryCollection(messages),
         )
 
-        async def edit_config(config_id, updates, reset_rotation=False):
+        async def edit_config(config_id, updates, reset_rotation=False, account_id=None):
             config.update(updates)
             return True
 
         query = SimpleNamespace(
             id="flow-0",
-            data="ar:create",
+            data="ar:101:create",
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
             from_user=SimpleNamespace(id=1),
@@ -445,15 +510,15 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
             patch.object(ui.autorotate, "get_config", new=AsyncMock(return_value=config)),
             patch.object(ui.autorotate, "_is_duplicate", new=AsyncMock(return_value=False)),
         ):
-            await click("ar:create", "flow-0")
-            await click("ar:gt:101:0", "flow-1")
-            await click("ar:gt:202:0", "flow-2")
-            await click("ar:gn:0", "flow-3")
-            await click(f"ar:mt:{second_id}:0", "flow-4")
-            await click(f"ar:mt:{first_id}:0", "flow-5")
-            await click("ar:mn:0", "flow-6")
-            await click("ar:is:60", "flow-7")
-            await click("ar:ok:config-id", "flow-8")
+            await click("ar:101:create", "flow-0")
+            await click("ar:101:gt:101:0", "flow-1")
+            await click("ar:101:gt:202:0", "flow-2")
+            await click("ar:101:gn:0", "flow-3")
+            await click(f"ar:101:mt:{second_id}:0", "flow-4")
+            await click(f"ar:101:mt:{first_id}:0", "flow-5")
+            await click("ar:101:mn:0", "flow-6")
+            await click("ar:101:is:60", "flow-7")
+            await click("ar:101:ok:config-id", "flow-8")
 
         self.assertEqual(config["group_ids"], [101, 202])
         self.assertEqual(config["message_ids"], [second_id, first_id])
@@ -499,7 +564,7 @@ class InlineAutoRotateTests(unittest.IsolatedAsyncioTestCase):
     async def test_callback_query_expiration_prevents_action_execution(self):
         query = SimpleNamespace(
             id="expired",
-            data="ar:create",
+            data="ar:101:create",
             answer=AsyncMock(side_effect=ui.BadRequest("Query is too old")),
         )
         update = SimpleNamespace(

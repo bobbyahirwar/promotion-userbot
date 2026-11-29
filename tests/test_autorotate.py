@@ -158,6 +158,17 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.db = FakeDatabase()
         self.database_patch = patch.object(autorotate, "get_db", return_value=self.db)
         self.database_patch.start()
+        from core.accounts import account_manager
+
+        self.client = SimpleNamespace(
+            send_message=AsyncMock(),
+            send_photo=AsyncMock(),
+            send_video=AsyncMock(),
+        )
+        self.client_patch = patch.object(
+            account_manager, "get_client", return_value=self.client
+        )
+        self.client_patch.start()
         self.log_patch = patch.object(autorotate, "_log_event", new=self._log_event)
         self.log_patch.start()
         await autorotate.shutdown()
@@ -166,6 +177,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await autorotate.shutdown()
         self.log_patch.stop()
+        self.client_patch.stop()
         self.database_patch.stop()
         self.account_scope.__exit__(None, None, None)
 
@@ -187,6 +199,119 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             reset_rotation=True,
         )
         return await autorotate.get_config(str(config["_id"]))
+
+    async def test_accounts_use_separate_data_clients_logs_and_scheduler_tasks(self):
+        databases = {account_id: FakeDatabase() for account_id in (101, 202)}
+        self.database_patch.stop()
+        self.database_patch = patch.object(
+            autorotate, "get_db", side_effect=databases.__getitem__
+        )
+        self.database_patch.start()
+        clients = {
+            101: SimpleNamespace(account_id=101),
+            202: SimpleNamespace(account_id=202),
+        }
+        configs = {}
+        messages = {}
+        for account_id, text in ((101, "Shreya message"), (202, "Reporter message")):
+            db = databases[account_id]
+            message = {"_id": ObjectId(), "type": "text", "text": text}
+            messages[account_id] = message
+            await db.messages.insert_one(message)
+            await db.groups.insert_one({
+                "chat_id": -10055,
+                "title": f"Group for {account_id}",
+            })
+            config = await autorotate.create_config(
+                f"rotation-{account_id}", account_id
+            )
+            await autorotate.edit_config(
+                str(config["_id"]),
+                {
+                    "group_ids": [-10055],
+                    "message_ids": [message["_id"]],
+                },
+                reset_rotation=True,
+                account_id=account_id,
+            )
+            configs[account_id] = await autorotate.get_config(
+                str(config["_id"]), account_id
+            )
+
+        sends = []
+
+        async def record_send(client, bot, chat_id, message, account_id):
+            sends.append((client.account_id, account_id, chat_id, message["text"]))
+
+        for account_id in (101, 202):
+            selected = await autorotate._load_selected_messages(
+                configs[account_id], account_id
+            )
+            with patch.object(autorotate, "_send_group", new=record_send):
+                await autorotate._run_group_cycle(
+                    configs[account_id],
+                    object(),
+                    selected,
+                    account_id,
+                    clients[account_id],
+                )
+            await autorotate._write_log(
+                configs[account_id], "account_test", account_id=account_id
+            )
+
+        self.assertEqual(
+            sends,
+            [
+                (101, 101, -10055, "Shreya message"),
+                (202, 202, -10055, "Reporter message"),
+            ],
+        )
+        self.assertEqual(len(databases[101].promotion_logs.documents), 2)
+        self.assertEqual(len(databases[202].promotion_logs.documents), 2)
+
+        task_started = asyncio.Event()
+        held_tasks = []
+
+        async def hold_worker(account_id, client, config_id, bot):
+            held_tasks.append((account_id, client, config_id))
+            if len(held_tasks) == 2:
+                task_started.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(autorotate, "get_db", side_effect=databases.__getitem__),
+            patch("core.accounts.account_manager.get_client", side_effect=clients.__getitem__),
+            patch.object(autorotate, "_run_config", new=hold_worker),
+        ):
+            for account_id in (101, 202):
+                started, _ = await autorotate.start_config(
+                    str(configs[account_id]["_id"]),
+                    object(),
+                    account_id=account_id,
+                )
+                self.assertTrue(started)
+            await asyncio.wait_for(task_started.wait(), timeout=1)
+            self.assertEqual(
+                {(account_id, client.account_id) for account_id, client, _ in held_tasks},
+                {(101, 101), (202, 202)},
+            )
+            self.assertIn(f"101:{configs[101]['_id']}", autorotate._jobs)
+            self.assertIn(f"202:{configs[202]['_id']}", autorotate._jobs)
+
+            await autorotate.stop_config(
+                str(configs[101]["_id"]), account_id=101
+            )
+            self.assertNotIn(f"101:{configs[101]['_id']}", autorotate._jobs)
+            self.assertIn(f"202:{configs[202]['_id']}", autorotate._jobs)
+            self.assertEqual(
+                (await autorotate.get_config(
+                    str(configs[202]["_id"]), 202
+                ))["status"],
+                "running",
+            )
+            await autorotate.stop_config(
+                str(configs[202]["_id"]), account_id=202
+            )
 
     async def test_new_config_defaults_to_ten_second_interval(self):
         config = await autorotate.create_config("default-interval")
@@ -320,7 +445,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         )
         sent = []
 
-        async def record_send(bot, chat_id, message):
+        async def record_send(client, bot, chat_id, message, account_id):
             sent.append((chat_id, message["_id"]))
 
         with patch.object(autorotate, "_send_group", new=record_send):
@@ -356,7 +481,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         )
         attempted = []
 
-        async def send_with_failure(bot, chat_id, saved_message):
+        async def send_with_failure(client, bot, chat_id, saved_message, account_id):
             attempted.append(chat_id)
             if chat_id == 101:
                 raise RuntimeError("group unavailable")
@@ -392,7 +517,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         }
         attempted = []
 
-        async def send_with_permanent_errors(bot, chat_id, saved_message):
+        async def send_with_permanent_errors(client, bot, chat_id, saved_message, account_id):
             attempted.append(chat_id)
             if chat_id in errors:
                 raise errors[chat_id]
@@ -416,7 +541,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         config["status"] = "running"
         message = {"_id": config["message_ids"][0], "type": "text", "text": "saved"}
 
-        async def temporary_failure(bot, chat_id, saved_message):
+        async def temporary_failure(client, bot, chat_id, saved_message, account_id):
             raise TimeoutError("temporary network issue")
 
         with patch.object(autorotate, "_send_group", new=temporary_failure):
@@ -493,14 +618,13 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             },
         ]
 
-        async def fake_download(bot, file_id):
+        async def fake_download(bot, file_id, account_id=None):
             return io.BytesIO(file_id.encode())
 
-        with patch.object(autorotate, "userbot", fake_userbot), patch.object(
-            autorotate, "_download_media", new=fake_download
+        with patch.object(autorotate, "_download_media", new=fake_download
         ), patch.object(autorotate, "_wait_for_group_cooldown", new=lambda db: asyncio.sleep(0)):
             for message in messages:
-                await autorotate._send_group(object(), 101, message)
+                await autorotate._send_group(fake_userbot, object(), 101, message, 1)
 
         self.assertEqual([entry[0] for entry in fake_userbot.sent], ["text", "photo", "video"])
         self.assertEqual(fake_userbot.sent[0][2], "<b>plain</b>")
@@ -540,7 +664,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, value):
                 self.value = value
 
-        async def send_with_wait(bot, chat_id, message):
+        async def send_with_wait(client, bot, chat_id, message, account_id):
             attempted.append(chat_id)
             if chat_id == 202 and attempted.count(202) == 1:
                 raise FakeFloodWait(30)
@@ -549,10 +673,12 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             current_time[0] += autorotate.timedelta(seconds=delay)
             await original_sleep(0)
 
-        async def run_resumed_cycle(config_id, bot):
-            resumed_config = await autorotate.get_config(str(config_id))
-            messages = await autorotate._load_selected_messages(resumed_config)
-            await autorotate._run_group_cycle(resumed_config, bot, messages)
+        async def run_resumed_cycle(account_id, client, config_id, bot):
+            resumed_config = await autorotate.get_config(str(config_id), account_id)
+            messages = await autorotate._load_selected_messages(resumed_config, account_id)
+            await autorotate._run_group_cycle(
+                resumed_config, bot, messages, account_id, client
+            )
             await self.db.autorotate_configs.update_one(
                 {"_id": config_id},
                 {"$set": {"status": "stopped"}},
@@ -576,9 +702,9 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(paused["pending_message_id"], second["_id"])
             self.assertEqual(paused["pending_message_index"], 1)
             self.assertEqual(paused["group_ids"], [101, 202])
-            recovery = autorotate._recovery_jobs[str(config["_id"])]
+            recovery = autorotate._recovery_jobs[f"1:{config['_id']}"]
             await recovery
-            await autorotate._jobs[str(config["_id"])]
+            await autorotate._jobs[f"1:{config['_id']}"]
 
         self.assertEqual(attempted, [101, 202, 202])
         completed = await autorotate.get_config(str(config["_id"]))
@@ -617,7 +743,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, value):
                 self.value = value
 
-        async def send_with_slowmode(bot, chat_id, message):
+        async def send_with_slowmode(client, bot, chat_id, message, account_id):
             attempts.append((chat_id, current_time[0]))
             slowmode_attempts[chat_id] += 1
             if slowmode_attempts[chat_id] == 1:
@@ -703,18 +829,20 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             current_time[0] += autorotate.timedelta(seconds=delay)
             await original_sleep(0)
 
-        async def run_restored_cycle(config_id, bot):
+        async def run_restored_cycle(account_id, client, config_id, bot):
             job_started.set()
             await continue_job.wait()
-            restored_config = await autorotate.get_config(str(config_id))
-            messages = await autorotate._load_selected_messages(restored_config)
-            await autorotate._run_group_cycle(restored_config, bot, messages)
+            restored_config = await autorotate.get_config(str(config_id), account_id)
+            messages = await autorotate._load_selected_messages(restored_config, account_id)
+            await autorotate._run_group_cycle(
+                restored_config, bot, messages, account_id, client
+            )
             await self.db.autorotate_configs.update_one(
                 {"_id": config_id},
                 {"$set": {"status": "stopped"}},
             )
 
-        async def record_send(bot, chat_id, message):
+        async def record_send(client, bot, chat_id, message, account_id):
             attempts.append((chat_id, current_time[0], message["_id"]))
 
         with (
@@ -726,7 +854,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await autorotate.restore_running_configs(object()), 1)
             await job_started.wait()
             self.assertEqual(await autorotate.restore_running_configs(object()), 0)
-            task = autorotate._jobs[str(config["_id"])]
+            task = autorotate._jobs[f"1:{config['_id']}"]
             continue_job.set()
             await task
 
@@ -766,7 +894,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
                 await release_sleep.wait()
                 await original_sleep(0)
 
-            async def send_with_slowmode(bot, target_chat_id, message):
+            async def send_with_slowmode(client, bot, target_chat_id, message, account_id):
                 attempts.append(target_chat_id)
                 raise FakeSlowmodeWait()
 
@@ -816,7 +944,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("identical rotation", error)
         self.assertTrue(await autorotate.delete_config(str(duplicate["_id"])))
 
-        async def wait_forever(config_id, bot):
+        async def wait_forever(*args):
             await asyncio.Event().wait()
 
         with patch.object(autorotate, "_run_config", new=wait_forever):
@@ -878,10 +1006,10 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         cycle_count = 0
         sleep_delays = []
 
-        async def run_private_cycle(current, bot, messages):
+        async def run_private_cycle(current, bot, messages, account_id=None):
             nonlocal cycle_count
             cycle_count += 1
-            await autorotate._finish_cycle(current, messages[0], 0)
+            await autorotate._finish_cycle(current, messages[0], 0, account_id)
             if cycle_count == 2:
                 await self.db.autorotate_configs.update_one(
                     {"_id": current["_id"]},
@@ -898,7 +1026,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             patch.object(autorotate.asyncio, "sleep", new=record_sleep),
         ):
             self.assertEqual(await autorotate.restore_running_configs(object()), 1)
-            task = autorotate._jobs[str(config["_id"])]
+            task = autorotate._jobs[f"1:{config['_id']}"]
             await task
 
         self.assertEqual(cycle_count, 2)
@@ -940,7 +1068,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             current_time[0] += autorotate.timedelta(seconds=delay)
             await original_sleep(0)
 
-        async def wait_forever(config_id, bot):
+        async def wait_forever(*args):
             await asyncio.Event().wait()
 
         with (
@@ -950,7 +1078,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         ):
             await autorotate._pause_after_wait(config, 30, "FloodWait", object())
             paused = await autorotate.get_config(str(config["_id"]))
-            recovery = autorotate._recovery_jobs[str(config["_id"])]
+            recovery = autorotate._recovery_jobs[f"1:{config['_id']}"]
             await recovery
 
         resumed = await autorotate.get_config(str(config["_id"]))
@@ -974,7 +1102,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             current_time[0] += autorotate.timedelta(seconds=delay)
             await original_sleep(0)
 
-        async def wait_forever(config_id, bot):
+        async def wait_forever(*args):
             await asyncio.Event().wait()
 
         with (
@@ -986,7 +1114,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             deadline = (await autorotate.get_config(str(config["_id"])))["resume_after"]
             self.assertEqual(autorotate._recovery_jobs, {})
             self.assertEqual(await autorotate.restore_running_configs(object()), 0)
-            recovery = autorotate._recovery_jobs[str(config["_id"])]
+            recovery = autorotate._recovery_jobs[f"1:{config['_id']}"]
             await recovery
 
         restored = await autorotate.get_config(str(config["_id"]))
@@ -1012,7 +1140,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             current_time[0] += autorotate.timedelta(seconds=delay)
             await original_sleep(0)
 
-        async def wait_forever(config_id, bot):
+        async def wait_forever(*args):
             await asyncio.Event().wait()
 
         with (
@@ -1024,8 +1152,8 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             await autorotate._pause_after_wait(second, 25, "FloodWait", object())
             first_deadline = (await autorotate.get_config(str(first["_id"])))["resume_after"]
             second_deadline = (await autorotate.get_config(str(second["_id"])))["resume_after"]
-            first_recovery = autorotate._recovery_jobs[str(first["_id"])]
-            second_recovery = autorotate._recovery_jobs[str(second["_id"])]
+            first_recovery = autorotate._recovery_jobs[f"1:{first['_id']}"]
+            second_recovery = autorotate._recovery_jobs[f"1:{second['_id']}"]
             self.assertIsNot(first_recovery, second_recovery)
             await asyncio.gather(first_recovery, second_recovery)
 
@@ -1051,7 +1179,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             current_time[0] += autorotate.timedelta(seconds=delay)
             await original_sleep(0)
 
-        async def wait_forever(config_id, bot):
+        async def wait_forever(*args):
             await asyncio.Event().wait()
 
         with (
@@ -1093,7 +1221,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             current_time[0] += autorotate.timedelta(seconds=delay)
             await original_sleep(0)
 
-        async def wait_forever(config_id, bot):
+        async def wait_forever(*args):
             await asyncio.Event().wait()
 
         with (
@@ -1102,13 +1230,13 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             patch.object(autorotate, "_run_config", new=wait_forever),
         ):
             await autorotate._pause_after_wait(config, 10, "FloodWait", object())
-            first_recovery = autorotate._recovery_jobs[str(config["_id"])]
+            first_recovery = autorotate._recovery_jobs[f"1:{config['_id']}"]
             await first_recovery
             await autorotate._cancel_job(config["_id"])
 
             resumed = await autorotate.get_config(str(config["_id"]))
             await autorotate._pause_after_wait(resumed, 20, "FloodWait", object())
-            second_recovery = autorotate._recovery_jobs[str(config["_id"])]
+            second_recovery = autorotate._recovery_jobs[f"1:{config['_id']}"]
             self.assertIsNot(first_recovery, second_recovery)
             await second_recovery
 
@@ -1147,16 +1275,16 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             current_time[0] += autorotate.timedelta(seconds=delay)
             await original_sleep(0)
 
-        async def send_with_second_floodwait(bot, chat_id, message):
+        async def send_with_second_floodwait(client, bot, chat_id, message, account_id):
             nonlocal send_attempts
             send_attempts += 1
             if send_attempts == 1:
                 raise autorotate.FloodWait(13, "FLOOD_WAIT_X")
 
-        async def run_resumed_cycle(config_id, bot):
-            current = await autorotate.get_config(str(config_id))
-            messages = await autorotate._load_selected_messages(current)
-            await autorotate._run_group_cycle(current, bot, messages)
+        async def run_resumed_cycle(account_id, client, config_id, bot):
+            current = await autorotate.get_config(str(config_id), account_id)
+            messages = await autorotate._load_selected_messages(current, account_id)
+            await autorotate._run_group_cycle(current, bot, messages, account_id, client)
             if send_attempts > 1:
                 await self.db.autorotate_configs.update_one(
                     {"_id": config_id},
@@ -1171,7 +1299,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         ):
             config = await autorotate.get_config(str(config["_id"]))
             await autorotate._pause_after_wait(config, 7, "FloodWait", object())
-            key = str(config["_id"])
+            key = f"1:{config['_id']}"
             while key in autorotate._recovery_jobs:
                 await autorotate._recovery_jobs[key]
 
@@ -1193,9 +1321,9 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         pending = await autorotate.get_config(str(config["_id"]))
 
         self.assertTrue(autorotate._ensure_recovery_job(pending, object()))
-        task = autorotate._recovery_jobs[str(config["_id"])]
+        task = autorotate._recovery_jobs[f"1:{config['_id']}"]
         self.assertFalse(autorotate._ensure_recovery_job(pending, object()))
-        self.assertIs(autorotate._recovery_jobs[str(config["_id"])], task)
+        self.assertIs(autorotate._recovery_jobs[f"1:{config['_id']}"], task)
         self.assertEqual(len(autorotate._recovery_jobs), 1)
 
     async def test_running_configuration_restores_after_scheduler_restart(self):
@@ -1205,7 +1333,7 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             {"$set": {"status": "running"}},
         )
 
-        async def wait_forever(config_id, bot):
+        async def wait_forever(*args):
             await asyncio.Event().wait()
 
         with patch.object(autorotate, "_run_config", new=wait_forever):
