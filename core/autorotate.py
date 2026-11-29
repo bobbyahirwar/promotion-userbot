@@ -812,45 +812,90 @@ async def _run_config(
     bot,
 ) -> None:
     key = _config_key(config_id, account_id)
+    retry_delay = MIN_GROUP_INTERVAL_SECONDS
     try:
         while True:
-            collection = _collection(account_id)
-            config = await collection.find_one({"_id": config_id})
-            if not config or config.get("status") != "running":
-                return
-
-            next_run_at = _to_datetime(config.get("next_run_at"))
-            if next_run_at:
-                delay = (next_run_at - _now()).total_seconds()
-                if delay > 0:
-                    await asyncio.sleep(delay)
-
-            config = await collection.find_one({"_id": config_id})
-            if not config or config.get("status") != "running":
-                return
-
+            config = None
             try:
-                messages = await _load_selected_messages(config, account_id)
-                if config.get("test_mode"):
-                    await _run_private_test(config, bot, messages, account_id)
-                else:
-                    await _run_group_cycle(config, bot, messages, account_id, client)
-            except ValueError as exc:
-                await _pause_for_invalid_config(config, str(exc), account_id)
-                return
+                collection = _collection(account_id)
+                config = await collection.find_one({"_id": config_id})
+                if not config or config.get("status") != "running":
+                    return
 
-            refreshed = await collection.find_one({"_id": config_id}, {"status": 1})
-            if not refreshed or refreshed.get("status") != "running":
-                return
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        config = await _collection(account_id).find_one({"_id": config_id})
-        if config:
-            await _pause_for_invalid_config(
-                config, f"{type(exc).__name__}: {exc}", account_id
-            )
-        log.exception("Auto-rotation task %s failed", key)
+                retry_delay = max(
+                    MIN_GROUP_INTERVAL_SECONDS,
+                    int(config.get("interval_seconds", MIN_GROUP_INTERVAL_SECONDS)),
+                )
+                next_run_at = _to_datetime(config.get("next_run_at"))
+                if next_run_at:
+                    delay = (next_run_at - _now()).total_seconds()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+
+                config = await collection.find_one({"_id": config_id})
+                if not config or config.get("status") != "running":
+                    return
+
+                try:
+                    messages = await _load_selected_messages(config, account_id)
+                    if config.get("test_mode"):
+                        await _run_private_test(config, bot, messages, account_id)
+                    else:
+                        await _run_group_cycle(config, bot, messages, account_id, client)
+                except ValueError as exc:
+                    await _pause_for_invalid_config(config, str(exc), account_id)
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception(
+                        "Auto-rotation task %s encountered an unexpected cycle error; retrying",
+                        key,
+                    )
+                    current = await collection.find_one(
+                        {"_id": config_id, "status": "running"}
+                    )
+                    if not current:
+                        return
+                    current_deadline = _to_datetime(current.get("next_run_at"))
+                    if current_deadline is None or current_deadline <= _now():
+                        retry_at = _now() + timedelta(seconds=retry_delay)
+                        await collection.update_one(
+                            {"_id": config_id, "status": "running"},
+                            {"$set": {"next_run_at": retry_at, "updated_at": _now()}},
+                        )
+                    continue
+
+                refreshed = await collection.find_one({"_id": config_id}, {"status": 1})
+                if not refreshed or refreshed.get("status") != "running":
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception(
+                    "Auto-rotation scheduler %s failed; retrying in %ss",
+                    key,
+                    retry_delay,
+                )
+                try:
+                    current = await _collection(account_id).find_one(
+                        {"_id": config_id, "status": "running"}
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception(
+                        "Could not read Auto-rotation scheduler state for %s; retrying in %ss",
+                        key,
+                        retry_delay,
+                    )
+                    await asyncio.sleep(retry_delay)
+                    continue
+                if not current:
+                    return
+                current_deadline = _to_datetime(current.get("next_run_at"))
+                if current_deadline is None or current_deadline <= _now():
+                    await asyncio.sleep(retry_delay)
     finally:
         if _jobs.get(key) is asyncio.current_task():
             _jobs.pop(key, None)

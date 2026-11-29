@@ -1113,6 +1113,220 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered["interval_seconds"], 37)
         self.assertEqual(recovered["status"], "stopped")
 
+    async def test_scheduler_runs_three_custom_interval_cycles_after_group_error(self):
+        first = {"_id": ObjectId(), "type": "text", "text": "first"}
+        second = {"_id": ObjectId(), "type": "text", "text": "second"}
+        for message in (first, second):
+            await self.db.messages.insert_one(message)
+        for chat_id in (101, 202):
+            await self.db.groups.insert_one({"chat_id": chat_id, "title": str(chat_id)})
+        config = await autorotate.create_config("scheduler-three-cycles")
+        await autorotate.edit_config(
+            str(config["_id"]),
+            {
+                "group_ids": [101, 202],
+                "message_ids": [first["_id"], second["_id"]],
+                "interval_seconds": 13,
+            },
+            reset_rotation=True,
+        )
+
+        current_time = [autorotate._now()]
+        original_sleep = asyncio.sleep
+        original_finish_cycle = autorotate._finish_cycle
+        sleep_delays = []
+        send_attempts = []
+        cycle_count = 0
+        group_failure_injected = False
+
+        async def advance_time(delay):
+            sleep_delays.append(delay)
+            current_time[0] += autorotate.timedelta(seconds=delay)
+            await original_sleep(0)
+
+        async def send_with_one_recoverable_error(client, bot, chat_id, message, account_id):
+            nonlocal group_failure_injected
+            send_attempts.append((chat_id, message["_id"], current_time[0]))
+            if (
+                not group_failure_injected
+                and chat_id == 101
+                and message["_id"] == first["_id"]
+            ):
+                group_failure_injected = True
+                raise RuntimeError("temporary group failure")
+
+        async def finish_and_stop_after_third(current, message, selected_index, account_id=None):
+            nonlocal cycle_count
+            interval = await original_finish_cycle(
+                current, message, selected_index, account_id
+            )
+            cycle_count += 1
+            if cycle_count == 3:
+                await self.db.autorotate_configs.update_one(
+                    {"_id": current["_id"]},
+                    {"$set": {"status": "stopped"}},
+                )
+            return interval
+
+        with (
+            patch.object(autorotate, "_now", side_effect=lambda: current_time[0]),
+            patch.object(autorotate.asyncio, "sleep", new=advance_time),
+            patch.object(autorotate, "_send_group", new=send_with_one_recoverable_error),
+            patch.object(autorotate, "_finish_cycle", new=finish_and_stop_after_third),
+        ):
+            started, _ = await autorotate.start_config(str(config["_id"]), object())
+            self.assertTrue(started)
+            task = autorotate._jobs[f"1:{config['_id']}"]
+            await asyncio.wait_for(task, timeout=2)
+
+        self.assertEqual(cycle_count, 3)
+        self.assertEqual(
+            [(chat_id, message_id) for chat_id, message_id, _ in send_attempts],
+            [
+                (101, first["_id"]),
+                (202, first["_id"]),
+                (101, second["_id"]),
+                (202, second["_id"]),
+                (101, first["_id"]),
+                (202, first["_id"]),
+            ],
+        )
+        self.assertAlmostEqual(
+            (send_attempts[2][2] - send_attempts[0][2]).total_seconds(),
+            13,
+            delta=0.1,
+        )
+        self.assertAlmostEqual(
+            (send_attempts[4][2] - send_attempts[2][2]).total_seconds(),
+            13,
+            delta=0.1,
+        )
+        self.assertEqual(len(sleep_delays), 2)
+        self.assertTrue(all(abs(delay - 13) < 0.1 for delay in sleep_delays))
+        persisted = await autorotate.get_config(str(config["_id"]))
+        self.assertEqual(persisted["status"], "stopped")
+        self.assertEqual(
+            persisted["next_run_at"],
+            current_time[0] + autorotate.timedelta(seconds=13),
+        )
+
+    async def test_scheduler_retries_unexpected_cycle_error_without_pausing(self):
+        config = await self._new_valid_config(interval=12)
+        current_time = [autorotate._now()]
+        original_sleep = asyncio.sleep
+        original_load_messages = autorotate._load_selected_messages
+        original_finish_cycle = autorotate._finish_cycle
+        sleep_delays = []
+        load_attempts = 0
+        send_count = 0
+        fail_next_load = False
+
+        async def advance_time(delay):
+            sleep_delays.append(delay)
+            current_time[0] += autorotate.timedelta(seconds=delay)
+            await original_sleep(0)
+
+        async def fail_once_then_load(current, account_id=None):
+            nonlocal load_attempts, fail_next_load
+            load_attempts += 1
+            if fail_next_load:
+                fail_next_load = False
+                raise RuntimeError("temporary message storage failure")
+            return await original_load_messages(current, account_id)
+
+        async def record_send(client, bot, chat_id, message, account_id):
+            nonlocal send_count
+            send_count += 1
+
+        async def finish_and_stop(current, message, selected_index, account_id=None):
+            interval = await original_finish_cycle(
+                current, message, selected_index, account_id
+            )
+            await self.db.autorotate_configs.update_one(
+                {"_id": current["_id"]},
+                {"$set": {"status": "stopped"}},
+            )
+            return interval
+
+        with (
+            patch.object(autorotate, "_now", side_effect=lambda: current_time[0]),
+            patch.object(autorotate.asyncio, "sleep", new=advance_time),
+            patch.object(autorotate, "_load_selected_messages", new=fail_once_then_load),
+            patch.object(autorotate, "_send_group", new=record_send),
+            patch.object(autorotate, "_finish_cycle", new=finish_and_stop),
+        ):
+            started, _ = await autorotate.start_config(str(config["_id"]), object())
+            self.assertTrue(started)
+            fail_next_load = True
+            task = autorotate._jobs[f"1:{config['_id']}"]
+            await asyncio.wait_for(task, timeout=2)
+
+        self.assertEqual(load_attempts, 3)
+        self.assertEqual(send_count, 1)
+        self.assertEqual(len(sleep_delays), 1)
+        self.assertAlmostEqual(sleep_delays[0], 12, delta=0.1)
+        persisted = await autorotate.get_config(str(config["_id"]))
+        self.assertEqual(persisted["status"], "stopped")
+
+    async def test_scheduler_pause_resume_and_stop_manage_one_worker(self):
+        config = await self._new_valid_config(interval=10)
+        current_time = [autorotate._now()]
+        original_sleep = asyncio.sleep
+        sleep_started = asyncio.Event()
+        release_sleep = asyncio.Event()
+        first_send = asyncio.Event()
+        second_send = asyncio.Event()
+        send_count = 0
+
+        async def controlled_sleep(delay):
+            sleep_started.set()
+            await release_sleep.wait()
+            release_sleep.clear()
+            current_time[0] += autorotate.timedelta(seconds=delay)
+            await original_sleep(0)
+
+        async def record_send(client, bot, chat_id, message, account_id):
+            nonlocal send_count
+            send_count += 1
+            (first_send if send_count == 1 else second_send).set()
+
+        with (
+            patch.object(autorotate, "_now", side_effect=lambda: current_time[0]),
+            patch.object(autorotate.asyncio, "sleep", new=controlled_sleep),
+            patch.object(autorotate, "_send_group", new=record_send),
+        ):
+            started, _ = await autorotate.start_config(str(config["_id"]), object())
+            self.assertTrue(started)
+            key = f"1:{config['_id']}"
+            first_job = autorotate._jobs[key]
+            await asyncio.wait_for(first_send.wait(), timeout=2)
+            await asyncio.wait_for(sleep_started.wait(), timeout=2)
+
+            self.assertTrue(await autorotate.pause_config(str(config["_id"])))
+            self.assertTrue(first_job.done())
+            self.assertEqual(send_count, 1)
+
+            sleep_started.clear()
+            resumed, _ = await autorotate.resume_config(str(config["_id"]), object())
+            self.assertTrue(resumed)
+            resumed_job = autorotate._jobs[key]
+            self.assertIsNot(resumed_job, first_job)
+            await asyncio.wait_for(sleep_started.wait(), timeout=2)
+            self.assertFalse(autorotate._ensure_job(config, object()))
+            self.assertEqual(autorotate.active_job_count(), 1)
+
+            sleep_started.clear()
+            release_sleep.set()
+            await asyncio.wait_for(second_send.wait(), timeout=2)
+            await asyncio.wait_for(sleep_started.wait(), timeout=2)
+            self.assertTrue(await autorotate.stop_config(str(config["_id"])))
+            self.assertTrue(resumed_job.done())
+
+        self.assertEqual(send_count, 2)
+        self.assertEqual(autorotate.active_job_count(), 0)
+        persisted = await autorotate.get_config(str(config["_id"]))
+        self.assertEqual(persisted["status"], "stopped")
+
     async def test_floodwait_is_persisted_and_blocks_resume(self):
         config = await self._new_valid_config()
         await self.db.autorotate_configs.update_one(
