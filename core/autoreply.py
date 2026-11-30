@@ -62,26 +62,34 @@ async def set_reply_message(account_id: int, text: str, html: str) -> None:
 
 
 async def on_private_message(client, message, account_id: int) -> None:
+    stage = "incoming message processing"
     try:
         if not message.chat or message.chat.type != ChatType.PRIVATE:
             return
         if message.outgoing or message.service:
             return
 
-        log.info("AutoReply received an incoming private DM for account %s.", account_id)
+        log.info("Incoming private DM received for account %s.", account_id)
+        log.info("AutoReply identified receiving account ID %s.", account_id)
         sender = message.from_user
         if not sender or sender.is_bot or int(sender.id) == int(account_id):
             return
 
+        stage = "settings lookup"
         settings = await get_settings(account_id)
+        log.info("AutoReply settings fetched for account %s.", account_id)
         enabled = settings.get("enabled") is True
+        log.info(
+            "AutoReply is %s for account %s.",
+            "enabled" if enabled else "disabled",
+            account_id,
+        )
         reply_text = settings.get("reply_text")
         has_reply = isinstance(reply_text, str) and bool(reply_text)
         log.info(
-            "AutoReply configuration for account %s: enabled=%s, reply_message_found=%s.",
+            "AutoReply reply message %s for account %s.",
+            "found" if has_reply else "missing",
             account_id,
-            enabled,
-            has_reply,
         )
         if not enabled:
             return
@@ -90,6 +98,7 @@ async def on_private_message(client, message, account_id: int) -> None:
             return
 
         reply_html = settings.get("reply_html")
+        stage = "Telegram send"
         if isinstance(reply_html, str):
             await client.send_message(
                 chat_id=message.chat.id,
@@ -102,16 +111,21 @@ async def on_private_message(client, message, account_id: int) -> None:
                 text=reply_text,
                 parse_mode=None,
             )
-        log.info("AutoReply successfully sent a reply for account %s.", account_id)
+        log.info("Telegram send succeeded for AutoReply account %s.", account_id)
     except FloodWait as exc:
         log.warning(
-            "AutoReply for account %s was rate-limited by Telegram for %s seconds; "
-            "the rejected reply will not be retried.",
+            "Telegram send failed for AutoReply account %s: rate-limited for %s "
+            "seconds; the rejected reply will not be retried.",
             account_id,
             exc.value,
         )
     except Exception:
-        log.exception("AutoReply failed for account %s.", account_id)
+        if stage == "Telegram send":
+            log.exception("Telegram send failed for AutoReply account %s.", account_id)
+        else:
+            log.exception(
+                "AutoReply failed for account %s during %s.", account_id, stage
+            )
 
 
 def register_client_handler(client, account_id: int) -> None:

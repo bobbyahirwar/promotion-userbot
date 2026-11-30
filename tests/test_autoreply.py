@@ -21,7 +21,10 @@ os.environ.update({
     "MONGO_URI": "mongodb://127.0.0.1:27017/promotionbot",
 })
 
+from pyrogram import Client
+from pyrogram.dispatcher import Dispatcher
 from pyrogram.enums import ChatType
+from pyrogram.handlers import MessageHandler
 from pyrogram.parser.html import HTML
 
 from core import autoreply
@@ -264,6 +267,85 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
         clients[1].send_message.assert_awaited_once_with(
             chat_id=500, text="Second account", parse_mode="html"
         )
+
+    async def test_pyrogram_dispatcher_routes_each_dm_and_repeats_replies(self):
+        class IncomingMessage:
+            def __init__(self, account_id, chat_type=ChatType.PRIVATE):
+                self.chat = SimpleNamespace(type=chat_type, id=500)
+                self.from_user = SimpleNamespace(id=500, is_bot=False)
+                self.outgoing = False
+                self.service = None
+                self.account_id = account_id
+
+        class DispatchClient:
+            def __init__(self):
+                self.loop = asyncio.get_running_loop()
+                self.workers = 1
+                self.no_updates = False
+                self.executor = None
+                self.dispatcher = Dispatcher(self)
+                self.send_message = AsyncMock()
+
+            def add_handler(self, handler, group=0):
+                return Client.add_handler(self, handler, group)
+
+        await autoreply.set_reply_message(101, "First account", "First account")
+        await autoreply.set_enabled(101, True)
+        await autoreply.set_reply_message(202, "Second account", "Second account")
+        await autoreply.set_enabled(202, True)
+
+        clients = [DispatchClient(), DispatchClient()]
+        processed = [asyncio.Queue(), asyncio.Queue()]
+        for client, completed in zip(clients, processed):
+            async def parse_message(update, users, chats):
+                return update, MessageHandler
+
+            client.dispatcher.update_parsers[IncomingMessage] = parse_message
+
+            async def observe(_client, message, queue=completed):
+                await queue.put(message)
+
+            client.add_handler(MessageHandler(observe), group=2)
+
+        for account_id, client in zip((101, 202), clients):
+            autoreply.register_client_handler(client, account_id)
+            autoreply.register_client_handler(client, account_id)
+            await client.dispatcher.start()
+        await asyncio.sleep(0)
+
+        try:
+            for client in clients:
+                self.assertEqual(len(client.dispatcher.groups[1]), 1)
+
+            async def dispatch(client, queue, message):
+                client.dispatcher.updates_queue.put_nowait((message, {}, {}))
+                await asyncio.wait_for(queue.get(), timeout=1)
+
+            await dispatch(clients[0], processed[0], IncomingMessage(101))
+            await dispatch(clients[0], processed[0], IncomingMessage(101))
+            await dispatch(clients[1], processed[1], IncomingMessage(202))
+
+            await autoreply.set_enabled(202, False)
+            await dispatch(clients[1], processed[1], IncomingMessage(202))
+            await dispatch(
+                clients[0], processed[0], IncomingMessage(101, ChatType.GROUP)
+            )
+            await dispatch(
+                clients[0], processed[0], IncomingMessage(101, ChatType.CHANNEL)
+            )
+
+            self.assertEqual(clients[0].send_message.await_count, 2)
+            self.assertEqual(clients[1].send_message.await_count, 1)
+            self.assertEqual(
+                [call.kwargs["text"] for call in clients[0].send_message.await_args_list],
+                ["First account", "First account"],
+            )
+            clients[1].send_message.assert_awaited_once_with(
+                chat_id=500, text="Second account", parse_mode="html"
+            )
+        finally:
+            for client in clients:
+                await client.dispatcher.stop()
 
     async def test_command_opens_account_picker_and_message_update_is_account_scoped(self):
         message = SimpleNamespace(reply_text=AsyncMock())

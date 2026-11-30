@@ -138,6 +138,10 @@ class _FakeClient:
         self.start_error = start_error
         self.is_connected = False
         self.stopped = False
+        self.handlers = []
+
+    def add_handler(self, handler, group=0):
+        self.handlers.append((handler, group))
 
     async def start(self):
         if self.start_error:
@@ -213,6 +217,12 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.selected_account_id, 202)
         self.assertTrue(self.clients[101].is_connected)
         self.assertTrue(self.clients[202].is_connected)
+        self.assertEqual(
+            sum(group == 1 for _, group in self.clients[101].handlers), 1
+        )
+        self.assertEqual(
+            sum(group == 1 for _, group in self.clients[202].handlers), 1
+        )
         saved = self.raw_db.accounts.documents
         self.assertEqual({doc["account_id"] for doc in saved}, {101, 202})
         self.assertEqual(saved[0]["session_string"], "pyrogram-session-101")
@@ -257,6 +267,8 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_identity_reuses_connected_client_without_another_record(self):
         first = await self.manager.add_session("pyrogram-session-101")
         original_client = self.manager.clients[101]
+        original_client.handlers.clear()
+        del original_client._autoreply_account_id
 
         duplicate = await self.manager.add_session("different-session-101")
 
@@ -265,6 +277,7 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.raw_db.accounts.documents), 1)
         self.assertIs(self.manager.clients[101], original_client)
         self.assertTrue(original_client.is_connected)
+        self.assertEqual(sum(group == 1 for _, group in original_client.handlers), 1)
         self.assertTrue(self.clients[101].stopped)
 
     async def test_legacy_record_is_found_by_telegram_id_and_updated_in_place(self):
@@ -361,6 +374,26 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.raw_db.accounts.documents), 2)
                 await restarted_manager.shutdown()
 
+    async def test_startup_registers_autoreply_for_an_already_connected_client(self):
+        self.raw_db.accounts.documents.append({
+            "_id": 101,
+            "owner_id": 1,
+            "account_id": 101,
+            "session_string": "pyrogram-session-101",
+            "active": True,
+            "selected": True,
+        })
+        client = _FakeClient(101)
+        client.is_connected = True
+        self.manager.clients[101] = client
+
+        await self.manager.startup()
+
+        autoreply_handlers = [
+            handler for handler, group in client.handlers if group == 1
+        ]
+        self.assertEqual(len(autoreply_handlers), 1)
+
     async def test_startup_retains_legacy_encrypted_only_records_without_connecting(self):
         legacy_record = {
             "_id": 101,
@@ -419,6 +452,9 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(await self.manager.reconnect_account(101))
         self.assertTrue(self.manager.clients[101].is_connected)
+        self.assertEqual(
+            sum(group == 1 for _, group in self.manager.clients[101].handlers), 1
+        )
         self.assertIs(self.manager.clients[202], other_client)
         self.assertTrue(other_client.is_connected)
 

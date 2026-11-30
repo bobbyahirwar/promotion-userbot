@@ -226,6 +226,7 @@ class AccountManager:
             account_id = int(record["account_id"])
             if account_id in self.clients and self.clients[account_id].is_connected:
                 self.status[account_id] = "Connected"
+                self._register_autoreply_updates(self.clients[account_id], account_id)
                 continue
             client = None
             stage = "Pyrogram client initialization"
@@ -310,6 +311,7 @@ class AccountManager:
                 username = me.username or ""
                 existing_client = self.clients.get(account_id)
                 if existing_client and existing_client.is_connected:
+                    self._register_autoreply_updates(existing_client, account_id)
                     registered = False
                 else:
                     now = datetime.now(timezone.utc)
