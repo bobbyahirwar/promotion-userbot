@@ -2,7 +2,7 @@ import logging
 import re
 from datetime import datetime, timezone
 
-from pyrogram.enums import ChatType
+from pyrogram.enums import ChatType, ParseMode
 from pyrogram.errors import FloodWait
 from pyrogram.handlers import MessageHandler
 
@@ -103,7 +103,7 @@ async def on_private_message(client, message, account_id: int) -> None:
             await client.send_message(
                 chat_id=message.chat.id,
                 text=reply_html,
-                parse_mode="html",
+                parse_mode=ParseMode.HTML,
             )
         else:
             await client.send_message(

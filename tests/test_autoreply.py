@@ -23,7 +23,7 @@ os.environ.update({
 
 from pyrogram import Client
 from pyrogram.dispatcher import Dispatcher
-from pyrogram.enums import ChatType
+from pyrogram.enums import ChatType, ParseMode
 from pyrogram.handlers import MessageHandler
 from pyrogram.parser.html import HTML
 
@@ -128,7 +128,7 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
         client.send_message.assert_awaited_once_with(
             chat_id=500,
             text="<b>Hello</b>",
-            parse_mode="html",
+            parse_mode=ParseMode.HTML,
         )
 
     async def test_enable_and_disable_buttons_change_only_selected_account(self):
@@ -231,7 +231,7 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
         send_message.assert_awaited_once_with(
             chat_id=500,
             text="First account",
-            parse_mode="html",
+            parse_mode=ParseMode.HTML,
         )
 
     async def test_registered_handlers_use_each_accounts_configuration(self):
@@ -262,10 +262,10 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
             await client.handlers[0].callback(client, message)
 
         clients[0].send_message.assert_awaited_once_with(
-            chat_id=500, text="First account", parse_mode="html"
+            chat_id=500, text="First account", parse_mode=ParseMode.HTML
         )
         clients[1].send_message.assert_awaited_once_with(
-            chat_id=500, text="Second account", parse_mode="html"
+            chat_id=500, text="Second account", parse_mode=ParseMode.HTML
         )
 
     async def test_pyrogram_dispatcher_routes_each_dm_and_repeats_replies(self):
@@ -341,7 +341,7 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
                 ["First account", "First account"],
             )
             clients[1].send_message.assert_awaited_once_with(
-                chat_id=500, text="Second account", parse_mode="html"
+                chat_id=500, text="Second account", parse_mode=ParseMode.HTML
             )
         finally:
             for client in clients:
