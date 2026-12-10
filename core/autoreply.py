@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -11,7 +12,9 @@ from database import get_db
 log = logging.getLogger(__name__)
 
 _SETTINGS_KEY = "autoreply"
+_REPLIED_KEY_PREFIX = "autoreply_replied:"
 _HANDLER_GROUP = 1
+_account_locks: dict[int, asyncio.Lock] = {}
 
 
 def pyrogram_html(text: str) -> str:
@@ -75,43 +78,62 @@ async def on_private_message(client, message, account_id: int) -> None:
         if not sender or sender.is_bot or int(sender.id) == int(account_id):
             return
 
-        stage = "settings lookup"
-        settings = await get_settings(account_id)
-        log.info("AutoReply settings fetched for account %s.", account_id)
-        enabled = settings.get("enabled") is True
-        log.info(
-            "AutoReply is %s for account %s.",
-            "enabled" if enabled else "disabled",
-            account_id,
-        )
-        reply_text = settings.get("reply_text")
-        has_reply = isinstance(reply_text, str) and bool(reply_text)
-        log.info(
-            "AutoReply reply message %s for account %s.",
-            "found" if has_reply else "missing",
-            account_id,
-        )
-        if not enabled:
-            return
+        account_id = int(account_id)
+        lock = _account_locks.setdefault(account_id, asyncio.Lock())
+        async with lock:
+            stage = "replied sender lookup"
+            replied_key = f"{_REPLIED_KEY_PREFIX}{int(sender.id)}"
+            state = get_db(account_id).state
+            if await state.find_one({"key": replied_key}):
+                return
 
-        if not has_reply:
-            return
+            stage = "settings lookup"
+            settings = await get_settings(account_id)
+            log.info("AutoReply settings fetched for account %s.", account_id)
+            enabled = settings.get("enabled") is True
+            log.info(
+                "AutoReply is %s for account %s.",
+                "enabled" if enabled else "disabled",
+                account_id,
+            )
+            reply_text = settings.get("reply_text")
+            has_reply = isinstance(reply_text, str) and bool(reply_text)
+            log.info(
+                "AutoReply reply message %s for account %s.",
+                "found" if has_reply else "missing",
+                account_id,
+            )
+            if not enabled or not has_reply:
+                return
 
-        reply_html = settings.get("reply_html")
-        stage = "Telegram send"
-        if isinstance(reply_html, str):
-            await client.send_message(
-                chat_id=message.chat.id,
-                text=reply_html,
-                parse_mode=ParseMode.HTML,
+            reply_html = settings.get("reply_html")
+            stage = "Telegram send"
+            if isinstance(reply_html, str):
+                await client.send_message(
+                    chat_id=message.chat.id,
+                    text=reply_html,
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await client.send_message(
+                    chat_id=message.chat.id,
+                    text=reply_text,
+                    parse_mode=None,
+                )
+            log.info("Telegram send succeeded for AutoReply account %s.", account_id)
+
+            stage = "replied sender persistence"
+            await state.update_one(
+                {"key": replied_key},
+                {
+                    "$setOnInsert": {
+                        "key": replied_key,
+                        "sender_id": int(sender.id),
+                        "replied_at": datetime.now(timezone.utc),
+                    }
+                },
+                upsert=True,
             )
-        else:
-            await client.send_message(
-                chat_id=message.chat.id,
-                text=reply_text,
-                parse_mode=None,
-            )
-        log.info("Telegram send succeeded for AutoReply account %s.", account_id)
     except FloodWait as exc:
         log.warning(
             "Telegram send failed for AutoReply account %s: rate-limited for %s "

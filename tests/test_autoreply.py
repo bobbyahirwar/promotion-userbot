@@ -79,6 +79,7 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
         self.client_patch.start()
 
     def tearDown(self):
+        autoreply._account_locks.clear()
         self.client_patch.stop()
         self.account_patch.stop()
         self.db_patch.stop()
@@ -124,11 +125,60 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
         )
 
         await autoreply.on_private_message(client, message, 101)
+        await autoreply.on_private_message(client, message, 101)
 
         client.send_message.assert_awaited_once_with(
             chat_id=500,
             text="<b>Hello</b>",
             parse_mode=ParseMode.HTML,
+        )
+
+    async def test_concurrent_messages_send_only_one_reply(self):
+        await autoreply.set_reply_message(101, "Reply", "Reply")
+        await autoreply.set_enabled(101, True)
+
+        async def send_message(**kwargs):
+            await asyncio.sleep(0.01)
+
+        client = SimpleNamespace(
+            send_message=AsyncMock(side_effect=send_message)
+        )
+        message = SimpleNamespace(
+            chat=SimpleNamespace(type=ChatType.PRIVATE, id=500),
+            from_user=SimpleNamespace(id=500, is_bot=False),
+            outgoing=False,
+            service=None,
+        )
+
+        await asyncio.gather(
+            autoreply.on_private_message(client, message, 101),
+            autoreply.on_private_message(client, message, 101),
+        )
+
+        client.send_message.assert_awaited_once_with(
+            chat_id=500, text="Reply", parse_mode=ParseMode.HTML
+        )
+
+    async def test_failed_send_is_not_persisted_and_can_be_retried(self):
+        await autoreply.set_reply_message(101, "Reply", "Reply")
+        await autoreply.set_enabled(101, True)
+        client = SimpleNamespace(
+            send_message=AsyncMock(side_effect=[RuntimeError("send failed"), None])
+        )
+        message = SimpleNamespace(
+            chat=SimpleNamespace(type=ChatType.PRIVATE, id=500),
+            from_user=SimpleNamespace(id=500, is_bot=False),
+            outgoing=False,
+            service=None,
+        )
+
+        with self.assertLogs("core.autoreply", level="ERROR"):
+            await autoreply.on_private_message(client, message, 101)
+        await autoreply.on_private_message(client, message, 101)
+
+        self.assertEqual(client.send_message.await_count, 2)
+        self.assertIsNotNone(
+            await self.states[101].find_one({"key": "autoreply_replied:500"})
         )
 
     async def test_enable_and_disable_buttons_change_only_selected_account(self):
@@ -268,7 +318,7 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
             chat_id=500, text="Second account", parse_mode=ParseMode.HTML
         )
 
-    async def test_pyrogram_dispatcher_routes_each_dm_and_repeats_replies(self):
+    async def test_pyrogram_dispatcher_replies_once_per_account_and_sender(self):
         class IncomingMessage:
             def __init__(self, account_id, chat_type=ChatType.PRIVATE):
                 self.chat = SimpleNamespace(type=chat_type, id=500)
@@ -324,6 +374,8 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
             await dispatch(clients[0], processed[0], IncomingMessage(101))
             await dispatch(clients[0], processed[0], IncomingMessage(101))
             await dispatch(clients[1], processed[1], IncomingMessage(202))
+            autoreply._account_locks.clear()
+            await dispatch(clients[0], processed[0], IncomingMessage(101))
 
             await autoreply.set_enabled(202, False)
             await dispatch(clients[1], processed[1], IncomingMessage(202))
@@ -334,11 +386,11 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
                 clients[0], processed[0], IncomingMessage(101, ChatType.CHANNEL)
             )
 
-            self.assertEqual(clients[0].send_message.await_count, 2)
+            self.assertEqual(clients[0].send_message.await_count, 1)
             self.assertEqual(clients[1].send_message.await_count, 1)
             self.assertEqual(
                 [call.kwargs["text"] for call in clients[0].send_message.await_args_list],
-                ["First account", "First account"],
+                ["First account"],
             )
             clients[1].send_message.assert_awaited_once_with(
                 chat_id=500, text="Second account", parse_mode=ParseMode.HTML
