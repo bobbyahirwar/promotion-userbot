@@ -1210,6 +1210,61 @@ class AutoRotateTests(unittest.IsolatedAsyncioTestCase):
             current_time[0] + autorotate.timedelta(seconds=13),
         )
 
+    async def test_twenty_group_cycle_continues_after_group_error_and_completes(self):
+        message = {"_id": ObjectId(), "type": "text", "text": "rotation"}
+        await self.db.messages.insert_one(message)
+        group_ids = list(range(100, 120))
+        for chat_id in group_ids:
+            await self.db.groups.insert_one({"chat_id": chat_id, "title": str(chat_id)})
+        config = await autorotate.create_config("twenty-groups")
+        await autorotate.edit_config(
+            str(config["_id"]),
+            {
+                "group_ids": group_ids,
+                "message_ids": [message["_id"]],
+                "interval_seconds": 17,
+            },
+            reset_rotation=True,
+        )
+        await self.db.autorotate_configs.update_one(
+            {"_id": config["_id"]},
+            {"$set": {"status": "running"}},
+        )
+        config = await autorotate.get_config(str(config["_id"]))
+
+        attempts = []
+
+        async def send_with_one_error(client, bot, chat_id, current_message, account_id):
+            attempts.append(chat_id)
+            if chat_id == 107:
+                raise RuntimeError("temporary network failure")
+
+        with (
+            patch.object(autorotate, "_send_group", new=send_with_one_error),
+            patch.object(
+                autorotate.promotion,
+                "_select_decorative_symbols",
+                return_value=("!", "?"),
+            ),
+            self.assertLogs(autorotate.log, level="INFO") as captured,
+        ):
+            interval = await autorotate._run_group_cycle(config, object(), [message])
+
+        self.assertEqual(interval, 17)
+        self.assertEqual(attempts, group_ids)
+        persisted = await autorotate.get_config(str(config["_id"]))
+        self.assertEqual(persisted["next_message_index"], 0)
+        self.assertEqual(persisted["last_message_id"], message["_id"])
+        self.assertNotIn("pending_message_id", persisted)
+        self.assertGreater(persisted["next_run_at"], autorotate._now())
+        logs = "\n".join(captured.output)
+        self.assertIn(f"config_id={config['_id']}", logs)
+        self.assertIn("account_id=1", logs)
+        self.assertIn("group=119 progress=20/20", logs)
+        self.assertIn("outcome=recoverable_error", logs)
+        self.assertIn("cycle complete", logs)
+        self.assertIn("next_run_at=", logs)
+
     async def test_scheduler_retries_unexpected_cycle_error_without_pausing(self):
         config = await self._new_valid_config(interval=12)
         current_time = [autorotate._now()]

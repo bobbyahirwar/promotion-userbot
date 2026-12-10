@@ -511,16 +511,27 @@ async def _pause_after_wait(
         config.update(fields)
         if _ensure_recovery_job(config, bot, _resolve_account_id(account_id), client):
             log.info(
-                "Auto-rotation %s FloodWait recovery scheduled for %s",
+                "Auto-rotation pause config_id=%s account_id=%s reason=%s "
+                "resume_after=%s next_run_at=%s recovery=scheduled",
                 config["_id"],
+                _resolve_account_id(account_id),
+                reason,
                 resume_after.isoformat(),
+                _to_datetime(config.get("next_run_at")).isoformat()
+                if _to_datetime(config.get("next_run_at"))
+                else "unset",
             )
     log.warning(
-        "Auto-rotation %s paused for %s (%ss); recovery at %s",
+        "Auto-rotation pause config_id=%s account_id=%s reason=%s wait_seconds=%s "
+        "resume_after=%s next_run_at=%s",
         config["_id"],
+        _resolve_account_id(account_id),
         reason,
         wait_seconds,
         resume_after.isoformat(),
+        _to_datetime(config.get("next_run_at")).isoformat()
+        if _to_datetime(config.get("next_run_at"))
+        else "unset",
     )
 
 
@@ -533,7 +544,15 @@ async def _pause_for_invalid_config(
          "$unset": {"auto_resume": ""}},
     )
     await _write_log(config, "paused", account_id=account_id, error=error)
-    log.error("Auto-rotation %s paused: %s", config["_id"], error)
+    log.error(
+        "Auto-rotation pause config_id=%s account_id=%s reason=%s next_run_at=%s",
+        config["_id"],
+        _resolve_account_id(account_id),
+        error,
+        _to_datetime(config.get("next_run_at")).isoformat()
+        if _to_datetime(config.get("next_run_at"))
+        else "unset",
+    )
 
 
 async def _finish_cycle(
@@ -567,6 +586,14 @@ async def _finish_cycle(
                 "pending_group_retry_after": "",
             },
         },
+    )
+    log.info(
+        "Auto-rotation cycle complete config_id=%s account_id=%s groups=%s "
+        "next_run_at=%s",
+        config["_id"],
+        _resolve_account_id(account_id),
+        len(config.get("pending_group_ids", config.get("group_ids", []))),
+        next_run_at.isoformat(),
     )
     return interval
 
@@ -645,7 +672,22 @@ async def _run_group_cycle(
     completed = set(config.get("pending_completed_group_ids", []))
     used_variations = set()
     group_variations = {}
+    group_positions = {
+        chat_id: index for index, chat_id in enumerate(pending_groups, start=1)
+    }
     retry_after_by_group = dict(config.get("pending_group_retry_after", {}))
+    log.info(
+        "Auto-rotation cycle start config_id=%s account_id=%s message_id=%s "
+        "group_count=%s completed_count=%s next_run_at=%s",
+        config_id,
+        account_id,
+        message["_id"],
+        len(pending_groups),
+        len(completed),
+        _to_datetime(config.get("next_run_at")).isoformat()
+        if _to_datetime(config.get("next_run_at"))
+        else "unset",
+    )
     groups = await db.groups.find({"chat_id": {"$in": pending_groups}}).to_list(len(pending_groups))
     group_by_id = {group["chat_id"]: group for group in groups}
     inactive_docs = await db.inactive_groups.find(
@@ -661,11 +703,10 @@ async def _run_group_cycle(
         try:
             symbols = group_variations.get(chat_id)
             if symbols is None:
-                while True:
-                    symbols = promotion._select_decorative_symbols(symbol_count=3)
-                    if symbols not in used_variations:
-                        used_variations.add(symbols)
-                        break
+                symbols = promotion._select_decorative_symbols(
+                    used_variations=used_variations,
+                    symbol_count=3,
+                )
                 group_variations[chat_id] = symbols
             await _send_group(
                 client,
@@ -677,6 +718,15 @@ async def _run_group_cycle(
         except FloodWait as exc:
             await _pause_after_wait(
                 config, int(exc.value), "FloodWait", bot, account_id, client
+            )
+            log.warning(
+                "Auto-rotation group progress config_id=%s account_id=%s "
+                "group=%s progress=%s/%s outcome=paused reason=FloodWait",
+                config_id,
+                account_id,
+                chat_id,
+                group_positions.get(chat_id, 0),
+                len(pending_groups),
             )
             return "floodwait"
         except SlowmodeWait as exc:
@@ -696,10 +746,16 @@ async def _run_group_cycle(
                 retry_after=retry_after,
             )
             log.info(
-                "Auto-rotation %s waiting %ss before retrying group %s",
+                "Auto-rotation group progress config_id=%s account_id=%s "
+                "group=%s progress=%s/%s outcome=waiting reason=SlowmodeWait "
+                "wait_seconds=%s retry_after=%s",
                 config_id,
-                wait_seconds,
+                account_id,
                 chat_id,
+                group_positions.get(chat_id, 0),
+                len(pending_groups),
+                wait_seconds,
+                retry_after.isoformat(),
             )
             return "slowmode"
         except _PERMANENT_GROUP_ERRORS as exc:
@@ -711,13 +767,24 @@ async def _run_group_cycle(
                 group_by_id[chat_id].get("title", ""),
                 account_id,
             )
+            outcome = "unavailable"
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
             await _write_log(
                 config, "group_error", account_id=account_id,
                 chat_id=chat_id, error=error,
             )
-            log.exception("Auto-rotation %s failed for group %s", config_id, chat_id)
+            log.exception(
+                "Auto-rotation group error config_id=%s account_id=%s "
+                "group=%s progress=%s/%s reason=%s",
+                config_id,
+                account_id,
+                chat_id,
+                group_positions.get(chat_id, 0),
+                len(pending_groups),
+                error,
+            )
+            outcome = "recoverable_error"
         else:
             await _write_log(
                 config,
@@ -727,10 +794,22 @@ async def _run_group_cycle(
                 group_title=group_by_id[chat_id].get("title", ""),
                 message_id=str(message["_id"]),
             )
-            log.info("Auto-rotation %s sent message to group %s", config_id, chat_id)
+            outcome = "sent"
         await _clear_group_slowmode_retry(config_id, chat_id, account_id)
         await _mark_group_complete(config_id, chat_id, account_id)
         completed.add(chat_id)
+        log.info(
+            "Auto-rotation group progress config_id=%s account_id=%s "
+            "group=%s progress=%s/%s outcome=%s completed=%s/%s",
+            config_id,
+            account_id,
+            chat_id,
+            group_positions.get(chat_id, 0),
+            len(pending_groups),
+            outcome,
+            len(completed),
+            len(pending_groups),
+        )
         return "complete"
 
     for chat_id in pending_groups:
@@ -741,6 +820,17 @@ async def _run_group_cycle(
             await _remove_unavailable_group(config, chat_id, error, account_id=account_id)
             await _mark_group_complete(config_id, chat_id, account_id)
             completed.add(chat_id)
+            log.warning(
+                "Auto-rotation group progress config_id=%s account_id=%s "
+                "group=%s progress=%s/%s outcome=unavailable completed=%s/%s",
+                config_id,
+                account_id,
+                chat_id,
+                group_positions.get(chat_id, 0),
+                len(pending_groups),
+                len(completed),
+                len(pending_groups),
+            )
             continue
         if chat_id in inactive or chat_id in blacklisted:
             error = "Group is inactive or blacklisted."
@@ -750,6 +840,17 @@ async def _run_group_cycle(
             )
             await _mark_group_complete(config_id, chat_id, account_id)
             completed.add(chat_id)
+            log.info(
+                "Auto-rotation group progress config_id=%s account_id=%s "
+                "group=%s progress=%s/%s outcome=skipped completed=%s/%s",
+                config_id,
+                account_id,
+                chat_id,
+                group_positions.get(chat_id, 0),
+                len(pending_groups),
+                len(completed),
+                len(pending_groups),
+            )
             continue
         retry_after = _to_datetime(retry_after_by_group.get(str(chat_id)))
         if retry_after and retry_after > _now():
@@ -830,6 +931,14 @@ async def _run_config(
                 if next_run_at:
                     delay = (next_run_at - _now()).total_seconds()
                     if delay > 0:
+                        log.info(
+                            "Auto-rotation scheduler waiting config_id=%s account_id=%s "
+                            "next_run_at=%s delay_seconds=%.1f",
+                            config_id,
+                            account_id,
+                            next_run_at.isoformat(),
+                            delay,
+                        )
                         await asyncio.sleep(delay)
 
                 config = await collection.find_one({"_id": config_id})
@@ -837,6 +946,16 @@ async def _run_config(
                     return
 
                 try:
+                    log.info(
+                        "Auto-rotation scheduler running cycle config_id=%s account_id=%s "
+                        "group_count=%s next_run_at=%s",
+                        config_id,
+                        account_id,
+                        len(config.get("group_ids", [])),
+                        _to_datetime(config.get("next_run_at")).isoformat()
+                        if _to_datetime(config.get("next_run_at"))
+                        else "unset",
+                    )
                     messages = await _load_selected_messages(config, account_id)
                     if config.get("test_mode"):
                         await _run_private_test(config, bot, messages, account_id)
