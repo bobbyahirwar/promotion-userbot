@@ -38,6 +38,7 @@ async def main():
     from database import init_db
     from handlers import accounts, admin, messages, groups, promo, blacklist, stats, inactive_groups
     from handlers import autoreply as autoreply_handler
+    from handlers import autojoin as autojoin_handler
     from handlers import autorotate as autorotate_handler
     import handlers.sync_groups as sync_groups_mod
     import handlers.health as health_mod
@@ -58,6 +59,7 @@ async def main():
     inactive_groups.register(bot_app)
     autorotate_handler.register(bot_app)
     autoreply_handler.register(bot_app)
+    autojoin_handler.register(bot_app)
     sync_groups_mod.register(bot_app)
     health_mod.register(bot_app)
 
