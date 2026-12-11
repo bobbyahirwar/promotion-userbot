@@ -2,16 +2,16 @@ from functools import wraps
 
 from telegram import Update
 from telegram.ext import ContextTypes, CommandHandler
-from config import OWNER_ID
+from config import is_admin
 from core.account_context import account_context
 
 # ── Access guard ──────────────────────────────────────────────────────────────
 
 def owner_only(handler):
-    """Decorator: silently ignore commands from anyone who isn't OWNER_ID."""
+    """Decorator: silently ignore commands from users who aren't configured admins."""
     @wraps(handler)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not update.effective_user or update.effective_user.id != OWNER_ID:
+        if not update.effective_user or not is_admin(update.effective_user.id):
             return
         if handler.__name__ in {
             "cmd_start",

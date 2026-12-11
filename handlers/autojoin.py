@@ -15,7 +15,7 @@ from telegram.ext import (
     filters,
 )
 
-from config import OWNER_ID
+from config import is_admin
 from core.accounts import account_manager
 
 _log = logging.getLogger(__name__)
@@ -150,7 +150,7 @@ async def _show_account_picker(message, operation: dict) -> None:
 
 
 async def cmd_autojoin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or update.effective_user.id != OWNER_ID:
+    if not update.effective_user or not is_admin(update.effective_user.id):
         return
     message = update.effective_message
     if not message or message.chat.type != "private":
@@ -207,11 +207,11 @@ async def cmd_autojoin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text("Could not load connected accounts for AutoJoin.")
 
 
-def _get_operation(query, operation_id: str) -> dict | None:
+def _get_operation(query, operation_id: str, user_id: int) -> dict | None:
     operation = _operations.get(operation_id)
     if (
         operation is None
-        or operation["owner_id"] != OWNER_ID
+        or operation["owner_id"] != user_id
         or operation["chat_id"] != query.message.chat_id
     ):
         return None
@@ -498,7 +498,7 @@ async def _run_operation(operation: dict, bot) -> None:
 
 
 async def _receive_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or update.effective_user.id != OWNER_ID:
+    if not update.effective_user or not is_admin(update.effective_user.id):
         return
     message = update.effective_message
     if not message or not message.text:
@@ -541,7 +541,7 @@ async def callback_autojoin(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     query = update.callback_query
     if not query:
         return
-    if not update.effective_user or update.effective_user.id != OWNER_ID:
+    if not update.effective_user or not is_admin(update.effective_user.id):
         await query.answer("Only the bot owner can use AutoJoin.", show_alert=True)
         return
 
@@ -555,7 +555,7 @@ async def callback_autojoin(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     except ValueError:
         await query.answer("Invalid account identifier.", show_alert=True)
         return
-    operation = _get_operation(query, operation_id)
+    operation = _get_operation(query, operation_id, update.effective_user.id)
     if not operation:
         await query.answer("This AutoJoin operation is no longer active.", show_alert=True)
         return

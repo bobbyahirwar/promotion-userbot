@@ -1,8 +1,14 @@
+import logging
 import os
+import re
 import sys
+from collections.abc import Mapping
+
 from dotenv import load_dotenv
 
 load_dotenv()
+
+log = logging.getLogger(__name__)
 
 REQUIRED_VARS = [
     "BOT_TOKEN",
@@ -25,6 +31,54 @@ API_HASH = os.getenv("API_HASH")
 SESSION_STRING = os.getenv("SESSION_STRING") or os.getenv("USERBOT_SESSION_STRING")
 OWNER_ID = int(os.getenv("OWNER_ID"))
 MONGO_URI = os.getenv("MONGO_URI")
+
+
+def parse_admin_ids(value: str, variable_name: str = "ADMIN_IDS") -> tuple[int, ...]:
+    """Parse positive Telegram user IDs without exposing invalid values in logs."""
+    admin_ids = []
+    seen = set()
+    invalid_count = 0
+    for entry in re.split(r"[,\s]+", value.strip()):
+        if not entry:
+            continue
+        if not entry.isascii() or not entry.isdecimal():
+            invalid_count += 1
+            continue
+        try:
+            admin_id = int(entry)
+        except ValueError:
+            invalid_count += 1
+            continue
+        if admin_id <= 0:
+            invalid_count += 1
+            continue
+        if admin_id not in seen:
+            seen.add(admin_id)
+            admin_ids.append(admin_id)
+
+    if invalid_count:
+        log.warning(
+            "Ignoring %d invalid value(s) in %s; admin IDs must be positive integers.",
+            invalid_count,
+            variable_name,
+        )
+    return tuple(admin_ids)
+
+
+def _configured_admin_ids(environ: Mapping[str, str], owner_id: int) -> tuple[int, ...]:
+    if "ADMIN_IDS" in environ:
+        return parse_admin_ids(environ["ADMIN_IDS"])
+    if "ADMIN_ID" in environ:
+        return parse_admin_ids(environ["ADMIN_ID"], "ADMIN_ID")
+    return (owner_id,)
+
+
+ADMIN_IDS = _configured_admin_ids(os.environ, OWNER_ID)
+
+
+def is_admin(user_id: int | None) -> bool:
+    return user_id is not None and user_id in ADMIN_IDS
+
 
 # Seconds between promotion cycles. Override via PROMOTION_INTERVAL_SECONDS
 # environment variable; defaults to 600 (10 minutes).

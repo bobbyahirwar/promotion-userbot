@@ -9,7 +9,7 @@ from telegram.ext import (
     filters,
 )
 
-from config import OWNER_ID
+from config import is_admin
 from core.accounts import account_manager
 from core.autoreply import (
     get_settings,
@@ -93,6 +93,8 @@ async def _dashboard_content(account_id: int, name: str):
 
 
 async def cmd_autoreply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_user or not is_admin(update.effective_user.id):
+        return
     context.user_data.pop(_PENDING_KEY, None)
     text, keyboard = await _account_picker_content()
     await update.effective_message.reply_text(text, reply_markup=keyboard)
@@ -101,7 +103,7 @@ async def cmd_autoreply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def _receive_reply_message(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    if not update.effective_user or update.effective_user.id != OWNER_ID:
+    if not update.effective_user or not is_admin(update.effective_user.id):
         return
     account_id = context.user_data.get(_PENDING_KEY)
     if account_id is None:
@@ -150,7 +152,7 @@ async def callback_autoreply(
     query = update.callback_query
     if not query:
         return
-    if not update.effective_user or update.effective_user.id != OWNER_ID:
+    if not update.effective_user or not is_admin(update.effective_user.id):
         await query.answer("Only the bot owner can manage AutoReply.", show_alert=True)
         return
 

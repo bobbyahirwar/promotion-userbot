@@ -11,7 +11,7 @@ from telegram.ext import (
     filters,
 )
 
-from config import OWNER_ID
+from config import is_admin
 from core import autorotate
 from core.account_context import account_context, current_account_id
 from core.accounts import account_manager
@@ -435,7 +435,7 @@ async def _show_configuration_list(query, page: int = 0, active_only: bool = Fal
     rows = []
     for config in configs[start:end]:
         status = config.get("status", "stopped")
-        draft = _get_draft(OWNER_ID)
+        draft = _get_draft(_owner_id(query))
         if draft and draft.get("config_id") == str(config["_id"]):
             status = "pending confirmation"
         label = f"{config.get('name', 'Rotation')} · {status} · {len(config.get('group_ids', []))} groups"
@@ -520,7 +520,7 @@ async def _show_configuration(query, config_id: str, notice: str | None = None) 
     config_id = str(config["_id"])
     status = config.get("status", "stopped")
     rows = []
-    pending_draft = _get_draft(OWNER_ID)
+    pending_draft = _get_draft(_owner_id(query))
     if pending_draft and pending_draft.get("config_id") == config_id and pending_draft.get("mode") == "new":
         rows.append([InlineKeyboardButton("✅ Confirm & Save", callback_data=_callback("ok", config_id))])
         rows.append([InlineKeyboardButton("Cancel Draft", callback_data=_callback("cancel", config_id))])
@@ -685,7 +685,7 @@ async def _show_custom_interval_prompt(query, user_id: int, context: ContextType
 
 async def _handle_custom_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = _owner_id(update)
-    if user_id is None or user_id != OWNER_ID:
+    if not is_admin(user_id):
         return
     account_id = _active_custom_interval_accounts.get(user_id)
     if account_id is None:
@@ -1097,7 +1097,7 @@ async def callback_autorotate(update: Update, context: ContextTypes.DEFAULT_TYPE
     query = update.callback_query
     if not query:
         return
-    if _owner_id(update) != OWNER_ID:
+    if not is_admin(_owner_id(update)):
         await _safe_answer(
             query, "Only the bot owner can use AutoRotate controls.", show_alert=True
         )
@@ -1128,10 +1128,11 @@ async def callback_autorotate(update: Update, context: ContextTypes.DEFAULT_TYPE
             text, keyboard = await _account_picker_content()
             await _edit_query(query, text, keyboard)
             return
-        if _get_custom_interval_input(OWNER_ID, account_id):
-            _active_custom_interval_accounts[OWNER_ID] = account_id
+        user_id = _owner_id(update)
+        if _get_custom_interval_input(user_id, account_id):
+            _active_custom_interval_accounts[user_id] = account_id
         else:
-            _active_custom_interval_accounts.pop(OWNER_ID, None)
+            _active_custom_interval_accounts.pop(user_id, None)
         await _safe_answer(query)
         with account_context(account_id):
             await _show_home(query)
@@ -1175,7 +1176,7 @@ async def _callback_autorotate_scoped(
     query = update.callback_query
     if not query:
         return
-    if _owner_id(update) != OWNER_ID:
+    if not is_admin(_owner_id(update)):
         await _safe_answer(query, "Only the bot owner can use AutoRotate controls.", show_alert=True)
         return
     callback_id = query.id
@@ -1187,7 +1188,7 @@ async def _callback_autorotate_scoped(
     if len(_callback_order) > 1000:
         _callback_ids.discard(_callback_order.pop(0))
 
-    user_id = OWNER_ID
+    user_id = _owner_id(update)
     lock = _callback_locks.setdefault(_state_key(user_id), asyncio.Lock())
     async with lock:
         data = action_data or (query.data or "").split(":")

@@ -403,7 +403,11 @@ class AutoReplyTests(unittest.IsolatedAsyncioTestCase):
         message = SimpleNamespace(reply_text=AsyncMock())
         context = SimpleNamespace(user_data={})
         await autoreply_ui.cmd_autoreply(
-            SimpleNamespace(effective_message=message), context
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=1),
+                effective_message=message,
+            ),
+            context,
         )
         self.assertIn("Select an account", message.reply_text.await_args.args[0])
 

@@ -2,7 +2,7 @@ import logging
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes, CommandHandler, CallbackQueryHandler
-from config import OWNER_ID
+from config import is_admin
 from handlers.admin import owner_only
 from core import promotion
 from core.accounts import account_manager
@@ -139,7 +139,7 @@ async def callback_promotion(update: Update, context: ContextTypes.DEFAULT_TYPE)
     query = update.callback_query
     if not query:
         return
-    if not update.effective_user or update.effective_user.id != OWNER_ID:
+    if not update.effective_user or not is_admin(update.effective_user.id):
         await query.answer("Only the bot owner can manage Promotion.", show_alert=True)
         return
     parts = (query.data or "").split(":")

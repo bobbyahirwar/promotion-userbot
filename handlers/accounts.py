@@ -14,7 +14,7 @@ from telegram.ext import (
     filters,
 )
 
-from config import OWNER_ID
+from config import is_admin
 from core.account_context import account_context
 from core.accounts import AccountError, DuplicateAccountError, account_manager
 
@@ -181,7 +181,7 @@ async def _callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query:
         return
-    if not update.effective_user or update.effective_user.id != OWNER_ID:
+    if not update.effective_user or not is_admin(update.effective_user.id):
         await query.answer("Only the bot owner can manage accounts.", show_alert=True)
         return
     await query.answer()
@@ -260,7 +260,7 @@ async def _callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _receive_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or update.effective_user.id != OWNER_ID:
+    if not update.effective_user or not is_admin(update.effective_user.id):
         return
     if not context.user_data.pop("awaiting_account_session", False):
         return
@@ -338,5 +338,5 @@ def register(app) -> None:
 
 
 async def _start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_user and update.effective_user.id == OWNER_ID:
+    if update.effective_user and is_admin(update.effective_user.id):
         await show_main_menu(update.effective_message)
